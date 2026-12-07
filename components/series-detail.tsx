@@ -32,6 +32,7 @@ import {
   safeEditionLink,
   type LibraryEntry,
   type LibrarySeries,
+  type LibraryVolumeGroup,
 } from "@/lib/library-catalog"
 
 function ReadStateIndicator({ entry }: { entry: LibraryEntry }) {
@@ -57,6 +58,90 @@ function ReadStateIndicator({ entry }: { entry: LibraryEntry }) {
   )
 }
 
+function titleIncludesIssue(title: string, issueLabel: string | null): boolean {
+  if (!issueLabel) return true
+  const lower = title.toLowerCase()
+  return issueLabel
+    .split("·")
+    .map((segment) => segment.trim().toLowerCase())
+    .every((segment) => segment && lower.includes(segment))
+}
+
+function EditionDetailsPanel({ entry, showFile = true }: { entry: LibraryEntry; showFile?: boolean }) {
+  const { file } = entry
+  const publication = file.metadata?.publication
+  const edition = publication?.edition ?? null
+  const editionLink = safeEditionLink(edition)
+  const isSuggestedEdition = !!edition && publication?.editionMatch === "suggested"
+
+  return (
+    <div className="border-t bg-muted/35 px-3 py-3 text-xs text-muted-foreground sm:px-4">
+      {isSuggestedEdition && (
+        <p className="mb-2 text-[11px] font-medium text-muted-foreground">
+          Edition details below are an automatic match and may differ from your exact release.
+        </p>
+      )}
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2">
+        {showFile && (
+          <div>
+            <dt className="inline font-medium text-foreground">File: </dt>
+            <dd className="inline font-mono break-all">{file.name}</dd>
+          </div>
+        )}
+        {edition?.publishers?.length ? (
+          <div>
+            <dt className="inline font-medium text-foreground">Publisher: </dt>
+            <dd className="inline">{edition.publishers.join(", ")}</dd>
+          </div>
+        ) : null}
+        {edition?.published && (
+          <div>
+            <dt className="inline font-medium text-foreground">Published: </dt>
+            <dd className="inline">{edition.published}</dd>
+          </div>
+        )}
+        {edition?.isbn?.length ? (
+          <div>
+            <dt className="inline font-medium text-foreground">ISBN: </dt>
+            <dd className="inline font-mono">{edition.isbn[0]}</dd>
+          </div>
+        ) : null}
+        {edition?.pages && edition.pages > 0 ? (
+          <div>
+            <dt className="inline font-medium text-foreground">Print pages: </dt>
+            <dd className="inline font-mono">{edition.pages}</dd>
+          </div>
+        ) : null}
+        {file.metadata?.edition && (
+          <div>
+            <dt className="inline font-medium text-foreground">Edition: </dt>
+            <dd className="inline">{file.metadata.edition}</dd>
+          </div>
+        )}
+        {file.metadata?.language && (
+          <div>
+            <dt className="inline font-medium text-foreground">Language: </dt>
+            <dd className="inline uppercase">{file.metadata.language}</dd>
+          </div>
+        )}
+        {editionLink && (
+          <div>
+            <a
+              href={editionLink.href}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+            >
+              {editionLink.label}
+              <ExternalLink aria-hidden="true" className="size-3" />
+            </a>
+          </div>
+        )}
+      </dl>
+    </div>
+  )
+}
+
 function VolumeRow({ entry, isLastRead }: { entry: LibraryEntry; isLastRead: boolean }) {
   const [detailsOpen, setDetailsOpen] = useState(false)
   const { file } = entry
@@ -65,8 +150,6 @@ function VolumeRow({ entry, isLastRead }: { entry: LibraryEntry; isLastRead: boo
   const issueLabel = entryIssueLabel(file)
   const publication = file.metadata?.publication
   const edition = publication?.edition ?? null
-  const editionLink = safeEditionLink(edition)
-  const isSuggestedEdition = !!edition && publication?.editionMatch === "suggested"
   const readable = isReadableArchive(file)
   const showPages = file.readStatus === "in_progress" && !!file.lastPage
   const coverCandidates = coverCandidatesForEntry(entry)
@@ -99,7 +182,7 @@ function VolumeRow({ entry, isLastRead }: { entry: LibraryEntry; isLastRead: boo
       <span className="flex min-w-0 flex-1 flex-col gap-1">
         <span className="flex flex-wrap items-center gap-2">
           <span className="truncate text-[15px] font-medium sm:text-base">{title}</span>
-          {issueLabel && !title.toLowerCase().includes(issueLabel.toLowerCase()) && (
+          {issueLabel && !titleIncludesIssue(title, issueLabel) && (
             <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
               {issueLabel}
             </span>
@@ -179,70 +262,168 @@ function VolumeRow({ entry, isLastRead }: { entry: LibraryEntry; isLastRead: boo
         )}
       </div>
 
-      {detailsOpen && hasExtraDetails && (
-        <div className="border-t bg-muted/35 px-3 py-3 text-xs text-muted-foreground sm:px-4">
-          {isSuggestedEdition && (
-            <p className="mb-2 text-[11px] font-medium text-muted-foreground">
-              Edition details below are an automatic match and may differ from your exact release.
-            </p>
-          )}
-          <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2">
-            <div>
-              <dt className="inline font-medium text-foreground">File: </dt>
-              <dd className="inline font-mono break-all">{file.name}</dd>
-            </div>
-            {edition?.publishers?.length ? (
-              <div>
-                <dt className="inline font-medium text-foreground">Publisher: </dt>
-                <dd className="inline">{edition.publishers.join(", ")}</dd>
-              </div>
-            ) : null}
-            {edition?.published && (
-              <div>
-                <dt className="inline font-medium text-foreground">Published: </dt>
-                <dd className="inline">{edition.published}</dd>
-              </div>
+      {detailsOpen && hasExtraDetails && <EditionDetailsPanel entry={entry} />}
+    </li>
+  )
+}
+
+function SplitVolumeGroup({
+  group,
+  seriesTitle,
+  lastReadId,
+}: {
+  group: LibraryVolumeGroup
+  seriesTitle: string
+  lastReadId: string | null
+}) {
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const lead = group.entries[0]
+  const edition = lead.file.metadata?.publication?.edition ?? null
+  const hasExtraDetails =
+    !!edition ||
+    !!lead.file.metadata?.language ||
+    !!lead.file.metadata?.edition ||
+    (lead.file.metadata?.tags?.length ?? 0) > 0
+
+  const allRead = group.completedCount === group.entries.length
+  const subtitleParts: string[] = [
+    `${group.completedCount}/${group.entries.length} parts read`,
+  ]
+  if (edition?.publishers?.[0]) subtitleParts.push(edition.publishers[0])
+  if (edition?.published || lead.file.metadata?.year) {
+    subtitleParts.push(edition?.published ?? lead.file.metadata?.year ?? "")
+  }
+  if (edition?.pages && edition.pages > 0) subtitleParts.push(`${edition.pages} pp`)
+
+  const groupHeading = group.volumeLabel ? `${seriesTitle} — ${group.volumeLabel}` : seriesTitle
+
+  return (
+    <li className="overflow-hidden">
+      <div className="flex items-center gap-3 bg-card/60 px-2 py-3 sm:gap-4 sm:px-3">
+        <CoverImage
+          candidates={group.coverCandidates}
+          accentColor={lead.file.metadata?.series?.coverColor}
+          className="h-14 w-10 shrink-0 rounded-md border sm:h-16 sm:w-11"
+          iconClassName="size-4"
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-[15px] font-semibold sm:text-base">{groupHeading}</span>
+            <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {group.entries.length} parts
+            </span>
+            {group.hasPutio && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                <Cloud aria-hidden="true" className="size-3" />
+                put.io
+              </span>
             )}
-            {edition?.isbn?.length ? (
-              <div>
-                <dt className="inline font-medium text-foreground">ISBN: </dt>
-                <dd className="inline font-mono">{edition.isbn[0]}</dd>
-              </div>
-            ) : null}
-            {edition?.pages && edition.pages > 0 ? (
-              <div>
-                <dt className="inline font-medium text-foreground">Print pages: </dt>
-                <dd className="inline font-mono">{edition.pages}</dd>
-              </div>
-            ) : null}
-            {file.metadata?.edition && (
-              <div>
-                <dt className="inline font-medium text-foreground">Edition: </dt>
-                <dd className="inline">{file.metadata.edition}</dd>
-              </div>
+            {allRead && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-read-surface px-2 py-0.5 text-[11px] font-medium text-read-foreground">
+                <Check aria-hidden="true" className="size-3" strokeWidth={2.4} />
+                Read
+              </span>
             )}
-            {file.metadata?.language && (
-              <div>
-                <dt className="inline font-medium text-foreground">Language: </dt>
-                <dd className="inline uppercase">{file.metadata.language}</dd>
-              </div>
-            )}
-            {editionLink && (
-              <div>
-                <a
-                  href={editionLink.href}
-                  target="_blank"
-                  rel="noreferrer noopener"
-                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-                >
-                  {editionLink.label}
-                  <ExternalLink aria-hidden="true" className="size-3" />
-                </a>
-              </div>
-            )}
-          </dl>
+          </div>
+
+          <div className="truncate text-xs text-muted-foreground sm:text-[13px]">
+            {subtitleParts.filter(Boolean).join(" · ")}
+          </div>
         </div>
-      )}
+
+        <span className="font-mono text-xs whitespace-nowrap text-muted-foreground sm:text-[13px]">
+          {group.totalSize ? formatFileSize(group.totalSize) : "—"}
+        </span>
+
+        {hasExtraDetails && (
+          <button
+            type="button"
+            aria-label={`${detailsOpen ? "Hide" : "Show"} details for ${groupHeading}`}
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen((open) => !open)}
+            className={cn(
+              "flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50",
+              detailsOpen && "bg-accent text-accent-foreground"
+            )}
+          >
+            <Info aria-hidden="true" className="size-4" strokeWidth={1.8} />
+          </button>
+        )}
+      </div>
+
+      {detailsOpen && hasExtraDetails && <EditionDetailsPanel entry={lead} showFile={false} />}
+
+      <ul className="divide-y border-t bg-background/40">
+        {group.entries.map((entry) => {
+          const { file } = entry
+          const partNumber = file.metadata?.part ?? file.metadata?.publication?.part
+          const partLabel = partNumber ? `Part ${partNumber}` : entryDisplayTitle(file)
+          const parsed = parseComicName(file.name, file.extension)
+          const readable = isReadableArchive(file)
+          const showPages = file.readStatus === "in_progress" && !!file.lastPage
+          const isLastRead = file.id === lastReadId
+
+          const partContent = (
+            <>
+              <span className="w-10 shrink-0 sm:w-11" aria-hidden="true" />
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="truncate text-sm font-medium">{partLabel}</span>
+                {entry.isPutio && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                    <Cloud aria-hidden="true" className="size-3" />
+                    put.io
+                  </span>
+                )}
+                {!readable && (
+                  <span className="shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    Unsupported ({parsed.format ?? "format"})
+                  </span>
+                )}
+                {showPages && (
+                  <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                    <span className="sr-only">
+                      Page {file.lastPage}
+                      {file.totalPages ? ` of ${file.totalPages}` : ""}
+                    </span>
+                    <span aria-hidden="true">
+                      {file.lastPage}
+                      {file.totalPages ? ` / ${file.totalPages}` : ""}
+                    </span>
+                  </span>
+                )}
+              </span>
+              <span className="font-mono text-xs whitespace-nowrap text-muted-foreground sm:text-[13px]">
+                {file.size ? formatFileSize(file.size) : "—"}
+              </span>
+              <ReadStateIndicator entry={entry} />
+            </>
+          )
+
+          return (
+            <li key={file.id} className={cn(isLastRead && "bg-reading-surface/40")}>
+              {readable ? (
+                <Link
+                  href={`/read/${encodeURIComponent(file.id)}`}
+                  prefetch={false}
+                  title={file.name}
+                  aria-label={`${groupHeading} — ${partLabel}`}
+                  className="flex min-h-12 items-center gap-3 px-2 py-2 outline-none transition-colors hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-ring/50 sm:gap-4 sm:px-3"
+                >
+                  {partContent}
+                </Link>
+              ) : (
+                <div
+                  title={`${file.name} (only CBZ and ZIP archives can be opened in the browser reader)`}
+                  className="flex min-h-12 items-center gap-3 px-2 py-2 opacity-65 sm:gap-4 sm:px-3"
+                >
+                  {partContent}
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
     </li>
   )
 }
@@ -282,7 +463,9 @@ export function SeriesDetail({ series, lastReadId, showSourceBadge }: SeriesDeta
 
   const percent =
     series.entries.length > 0 ? Math.round((series.completedCount / series.entries.length) * 100) : 0
-  const countLabel = `${series.entries.length} ${series.entries.length === 1 ? "volume" : "volumes"}`
+  const countLabel = series.hasSplitVolumes
+    ? `${series.volumeCount} ${series.volumeCount === 1 ? "volume" : "volumes"} · ${series.entries.length} parts`
+    : `${series.entries.length} ${series.entries.length === 1 ? "volume" : "volumes"}`
   const staff = meta?.staff ?? []
   const hasGenresOrTags = series.genres.length > 0 || series.tags.length > 0
   const hasFacts =
@@ -501,9 +684,20 @@ export function SeriesDetail({ series, lastReadId, showSourceBadge }: SeriesDeta
         </div>
 
         <ul className="divide-y border-y">
-          {series.entries.map((entry) => (
-            <VolumeRow key={entry.file.id} entry={entry} isLastRead={entry.file.id === lastReadId} />
-          ))}
+          {series.volumeGroups.map((group) =>
+            group.isSplitVolume ? (
+              <SplitVolumeGroup
+                key={group.key}
+                group={group}
+                seriesTitle={series.title}
+                lastReadId={lastReadId}
+              />
+            ) : (
+              group.entries.map((entry) => (
+                <VolumeRow key={entry.file.id} entry={entry} isLastRead={entry.file.id === lastReadId} />
+              ))
+            )
+          )}
         </ul>
       </section>
     </div>

@@ -49,6 +49,20 @@ export interface LibraryEntry {
   isPutio: boolean;
 }
 
+export interface LibraryVolumeGroup {
+  key: string;
+  volumeLabel: string | null;
+  normalizedVolume: string | null;
+  isSplitVolume: boolean;
+  entries: LibraryEntry[];
+  totalSize: number;
+  completedCount: number;
+  inProgressCount: number;
+  nextEntry: LibraryEntry;
+  coverCandidates: string[];
+  hasPutio: boolean;
+}
+
 export interface LibrarySeries {
   key: string;
   sourceId: string;
@@ -59,6 +73,9 @@ export interface LibrarySeries {
   subtitle: string | null;
   metadata: SeriesMetadata | null;
   entries: LibraryEntry[];
+  volumeGroups: LibraryVolumeGroup[];
+  volumeCount: number;
+  hasSplitVolumes: boolean;
   folderIds: string[];
   primaryFolderId: string;
   coverCandidates: string[];
@@ -479,8 +496,19 @@ export function entryIssueLabel(file: File): string | null {
   const parts: string[] = [];
   if (volume) parts.push(`Vol. ${volume}`);
   if (chapter) parts.push(`Ch. ${chapter}`);
-  if (part) parts.push(`Pt. ${part}`);
+  if (part) parts.push(`Part ${part}`);
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export function normalizeVolumeRangeKey(value: unknown): string | null {
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : null;
+  if (typeof value !== "string") return null;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?$/);
+  if (!match) return null;
+  const start = String(Number(match[1]));
+  if (!match[2]) return start;
+  const end = String(Number(match[2]));
+  return `${start}-${end}`;
 }
 
 export function formatSeriesStatus(status?: string | null): string | null {
@@ -549,27 +577,111 @@ export function cleanDescription(description?: string | null): string {
     .trim();
 }
 
-function numericSortValue(value: unknown): number {
-  if (typeof value === "number") return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
-  if (typeof value !== "string") return Number.POSITIVE_INFINITY;
-  const match = value.match(/\d+(?:\.\d+)?/);
-  return match ? Number.parseFloat(match[0]) : Number.POSITIVE_INFINITY;
+function parseNumericRange(value: unknown): [number, number] {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? [value, value] : [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  }
+  if (typeof value !== "string") return [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  const match = value.match(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?/);
+  if (!match) return [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  const start = Number.parseFloat(match[1]);
+  const end = match[2] ? Number.parseFloat(match[2]) : start;
+  return [start, end];
+}
+
+function compareRanges(a: unknown, b: unknown): number {
+  const [startA, endA] = parseNumericRange(a);
+  const [startB, endB] = parseNumericRange(b);
+  if (startA !== startB) return startA - startB;
+  if (endA !== endB) return endA - endB;
+  return 0;
 }
 
 export function compareEntries(a: LibraryEntry, b: LibraryEntry): number {
-  const volA = numericSortValue(a.file.metadata?.volume ?? a.file.metadata?.publication?.number);
-  const volB = numericSortValue(b.file.metadata?.volume ?? b.file.metadata?.publication?.number);
-  if (volA !== volB) return volA - volB;
+  const byVol = compareRanges(
+    a.file.metadata?.volume ?? a.file.metadata?.publication?.number,
+    b.file.metadata?.volume ?? b.file.metadata?.publication?.number
+  );
+  if (byVol !== 0) return byVol;
 
-  const chA = numericSortValue(a.file.metadata?.chapter);
-  const chB = numericSortValue(b.file.metadata?.chapter);
-  if (chA !== chB) return chA - chB;
+  const byChapter = compareRanges(a.file.metadata?.chapter, b.file.metadata?.chapter);
+  if (byChapter !== 0) return byChapter;
 
-  const partA = numericSortValue(a.file.metadata?.part ?? a.file.metadata?.publication?.part);
-  const partB = numericSortValue(b.file.metadata?.part ?? b.file.metadata?.publication?.part);
-  if (partA !== partB) return partA - partB;
+  const byPart = compareRanges(
+    a.file.metadata?.part ?? a.file.metadata?.publication?.part,
+    b.file.metadata?.part ?? b.file.metadata?.publication?.part
+  );
+  if (byPart !== 0) return byPart;
 
   return a.file.name.localeCompare(b.file.name, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function groupSeriesEntries(entries: LibraryEntry[]): LibraryVolumeGroup[] {
+  const buckets: {
+    key: string;
+    normalizedVolume: string | null;
+    rawVolume: string | null;
+    entries: LibraryEntry[];
+  }[] = [];
+  const byVolKey = new Map<string, (typeof buckets)[number]>();
+
+  for (const entry of entries) {
+    const rawVolume = entry.file.metadata?.volume ?? entry.file.metadata?.publication?.number ?? null;
+    const normalizedVolume = normalizeVolumeRangeKey(rawVolume);
+    if (normalizedVolume) {
+      const key = `vol:${normalizedVolume}`;
+      const existing = byVolKey.get(key);
+      if (existing) {
+        existing.entries.push(entry);
+        continue;
+      }
+      const bucket = { key, normalizedVolume, rawVolume, entries: [entry] };
+      byVolKey.set(key, bucket);
+      buckets.push(bucket);
+    } else {
+      buckets.push({
+        key: `entry:${entry.file.id}`,
+        normalizedVolume: null,
+        rawVolume: null,
+        entries: [entry],
+      });
+    }
+  }
+
+  return buckets.map((bucket) => {
+    const hasPart = bucket.entries.some((entry) => !!(entry.file.metadata?.part ?? entry.file.metadata?.publication?.part));
+    const isSplitVolume = bucket.normalizedVolume !== null && bucket.entries.length > 1 && hasPart;
+    const totalSize = bucket.entries.reduce((sum, entry) => sum + (entry.file.size || 0), 0);
+    const completedCount = bucket.entries.filter((entry) => entry.file.readStatus === "completed").length;
+    const inProgressCount = bucket.entries.filter((entry) => entry.file.readStatus === "in_progress").length;
+    const readable = bucket.entries.filter((entry) => isReadableArchive(entry.file));
+    const candidates = readable.length > 0 ? readable : bucket.entries;
+    const nextEntry =
+      candidates.find((entry) => entry.file.readStatus === "in_progress") ??
+      candidates.find((entry) => entry.file.readStatus !== "completed") ??
+      candidates[0];
+    const seenCovers = new Set<string>();
+    for (const entry of bucket.entries) {
+      for (const url of coverCandidatesForEntry(entry)) {
+        if (url && !seenCovers.has(url)) seenCovers.add(url);
+      }
+      if (seenCovers.size >= 4) break;
+    }
+
+    return {
+      key: bucket.key,
+      volumeLabel: bucket.rawVolume ? `Vol. ${bucket.rawVolume}` : bucket.normalizedVolume ? `Vol. ${bucket.normalizedVolume}` : null,
+      normalizedVolume: bucket.normalizedVolume,
+      isSplitVolume,
+      entries: bucket.entries,
+      totalSize,
+      completedCount,
+      inProgressCount,
+      nextEntry,
+      coverCandidates: [...seenCovers],
+      hasPutio: bucket.entries.some((entry) => entry.isPutio),
+    };
+  });
 }
 
 function seriesTitleForGroup(
@@ -802,6 +914,8 @@ export function buildLibraryCatalog(
       const folderIds = [...folderIdSet];
       const primaryFolderId = folderIds[0] ?? bucket.rootFolderId;
       const hasRich = !!group.metadata || sortedEntries.some((entry) => !!entry.file.metadata);
+      const volumeGroups = groupSeriesEntries(sortedEntries);
+      const hasSplitVolumes = volumeGroups.some((vol) => vol.isSplitVolume);
 
       const seriesItem: LibrarySeries = {
         key,
@@ -813,6 +927,9 @@ export function buildLibraryCatalog(
         subtitle,
         metadata: group.metadata,
         entries: sortedEntries,
+        volumeGroups,
+        volumeCount: volumeGroups.length,
+        hasSplitVolumes,
         folderIds,
         primaryFolderId,
         coverCandidates: coverCandidatesForSeries(group.metadata, sortedEntries, bucket.url ?? bucket.origin),

@@ -462,7 +462,9 @@ function SeriesCard({
 
         <div className="mt-auto flex items-center justify-between gap-2 pt-1.5 font-mono text-[11px] text-muted-foreground">
           <span className="truncate">
-            {series.entries.length} {series.entries.length === 1 ? "vol" : "vols"}
+            {series.hasSplitVolumes
+              ? `${series.volumeCount} ${series.volumeCount === 1 ? "vol" : "vols"} · ${series.entries.length} parts`
+              : `${series.entries.length} ${series.entries.length === 1 ? "vol" : "vols"}`}
             {statusLabel ? ` · ${statusLabel}` : ""}
           </span>
           <span className="shrink-0">{series.totalSize ? formatFileSize(series.totalSize) : ""}</span>

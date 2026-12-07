@@ -34,25 +34,41 @@ function isPutioFolderId(id: string): boolean {
   return id === "putio-root" || id.endsWith(":putio-root");
 }
 
-function numericSortValue(value: unknown): number {
-  if (typeof value === "number") return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
-  if (typeof value !== "string") return Number.POSITIVE_INFINITY;
-  const match = value.match(/\d+(?:\.\d+)?/);
-  return match ? Number.parseFloat(match[0]) : Number.POSITIVE_INFINITY;
+function parseNumericRange(value: unknown): [number, number] {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? [value, value] : [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  }
+  if (typeof value !== "string") return [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  const match = value.match(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?/);
+  if (!match) return [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  const start = Number.parseFloat(match[1]);
+  const end = match[2] ? Number.parseFloat(match[2]) : start;
+  return [start, end];
+}
+
+function compareRanges(a: unknown, b: unknown): number {
+  const [startA, endA] = parseNumericRange(a);
+  const [startB, endB] = parseNumericRange(b);
+  if (startA !== startB) return startA - startB;
+  if (endA !== endB) return endA - endB;
+  return 0;
 }
 
 function compareSeriesFiles(a: File, b: File): number {
-  const volA = numericSortValue(a.metadata?.volume ?? a.metadata?.publication?.number);
-  const volB = numericSortValue(b.metadata?.volume ?? b.metadata?.publication?.number);
-  if (volA !== volB) return volA - volB;
+  const byVol = compareRanges(
+    a.metadata?.volume ?? a.metadata?.publication?.number,
+    b.metadata?.volume ?? b.metadata?.publication?.number
+  );
+  if (byVol !== 0) return byVol;
 
-  const chA = numericSortValue(a.metadata?.chapter);
-  const chB = numericSortValue(b.metadata?.chapter);
-  if (chA !== chB) return chA - chB;
+  const byChapter = compareRanges(a.metadata?.chapter, b.metadata?.chapter);
+  if (byChapter !== 0) return byChapter;
 
-  const partA = numericSortValue(a.metadata?.part ?? a.metadata?.publication?.part);
-  const partB = numericSortValue(b.metadata?.part ?? b.metadata?.publication?.part);
-  if (partA !== partB) return partA - partB;
+  const byPart = compareRanges(
+    a.metadata?.part ?? a.metadata?.publication?.part,
+    b.metadata?.part ?? b.metadata?.publication?.part
+  );
+  if (byPart !== 0) return byPart;
 
   return a.name.localeCompare(b.name, "en", { numeric: true, sensitivity: "base" });
 }
