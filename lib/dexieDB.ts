@@ -44,7 +44,7 @@ export interface DownloadRecord {
   id: string; url: string; name?: string; coverThumbnail?: string; previous?: DownloadRecord;
   status: ComicDownloadStatus; progress: number;
   backend: "idb" | "opfs"; archiveFile?: string; pendingFile?: string; token?: string;
-  fileSize?: number; receivedBytes?: number; downloadedAt?: number; lastAccessedAt?: number; error?: string;
+  fileSize?: number; catalogSize?: number; receivedBytes?: number; downloadedAt?: number; lastAccessedAt?: number; updatedAt?: number; error?: string;
 }
 
 export interface ComicBookmark {

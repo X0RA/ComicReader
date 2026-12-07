@@ -41,9 +41,18 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
     setState({ id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: 0, phase: "Opening comic…" });
     async function load() {
       try {
-        const catalog = await localCatalog() ?? (isOfflineReading() ? [] : await db.updateFromRemoteDB());
+        const cached = await localCatalog();
+        let catalog = cached ?? (isOfflineReading() ? [] : await db.updateFromRemoteDB());
         if (cancelled) return;
-        const chapter = findReaderChapter(catalog, id);
+        let chapter = findReaderChapter(catalog, id);
+        if (!chapter && cached && !isOfflineReading()) {
+          try {
+            await db.updateFromRemoteDB();
+            if (cancelled) return;
+            catalog = await localCatalog() ?? [];
+            chapter = findReaderChapter(catalog, id);
+          } catch { /* Fall through to the missing-comic message if refresh fails. */ }
+        }
         if (!chapter) throw new Error("This comic is not in the library. Return to the library to refresh the catalog.");
         update({ chapter });
         const saved = await db.getComicStatus(id);
@@ -53,7 +62,7 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
             if (tracker && status?.status === "in_progress") update({ progress: status.progress });
           }).catch(() => {});
         }, 350);
-        await withArchive({ id, url: chapter.comic.link, name: chapter.comic.name }, async (blob, record) => {
+        await withArchive({ id, url: chapter.comic.link, name: chapter.comic.name, size: chapter.comic.size || undefined }, async (blob, record) => {
           clearInterval(tracker); tracker = undefined;
           if (cancelled) return;
           update({ phase: "Preparing nearby pages…", progress: 0 });
@@ -122,7 +131,7 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
         }, controller.signal);
         if (cancelled) return;
         // Same real remote/cache path as an explicit open. A failed preload is nonfatal.
-        if (chapter.next) preloadComic({ id: chapter.next.id, url: chapter.next.link, name: chapter.next.name });
+        if (chapter.next) preloadComic({ id: chapter.next.id, url: chapter.next.link, name: chapter.next.name, size: chapter.next.size || undefined });
       } catch (error) {
         update({ loading: false, preparing: false, error: error instanceof Error && error.message ? error.message : "Unable to open this comic." });
       } finally { clearInterval(tracker); }

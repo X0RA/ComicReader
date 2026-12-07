@@ -12,7 +12,7 @@ import BookmarkSidebar from "./_bookmarkSidebar";
 import { parseComicName } from "@/lib/comic-name";
 import { pairReaderPages, type ReaderPage } from "@/lib/reader-pages";
 import { effectiveReaderLayout, tapNavigation } from "@/lib/reader-settings";
-import type { ReaderChapter } from "@/lib/reader-catalog";
+import { decodeComicRouteId, type ReaderChapter } from "@/lib/reader-catalog";
 import { useComic } from "./_useComic";
 import { useReaderSettings, useReaderWakeLock } from "./_readerHooks";
 import ComicView, { type ComicViewHandle } from "./_comicView";
@@ -128,7 +128,7 @@ function Reader({ id, chapter, pages, initialPage, prepared, preparing, prioriti
     // Do not auto-advance merely because a restored page is already at the end.
     if (panel || bookmarksOpen || bookmarkEditor || performance.now() - started.current < 1000) return;
     if (pages[pages.length - 1].status === "pending") { prioritize(pages.length); return; }
-    complete.current = true;
+    if (pages[pages.length - 1].status !== "error") complete.current = true;
     latest.current = { page: pages.length, lastPage: pages.length, ready: true };
     setCurrentPage(pages.length);
     if (settings.autoScroll > 0) setAutoPaused(true);
@@ -162,7 +162,7 @@ function Reader({ id, chapter, pages, initialPage, prepared, preparing, prioriti
   useEffect(() => {
     if (!ready) return;
     if (!visibleReady) return;
-    if (lastPage === pages.length) complete.current = true;
+    if (lastPage === pages.length && pages[pages.length - 1].status !== "error") complete.current = true;
     const timer = setTimeout(() => {
       void saveProgress(id, page, pages.length, complete.current).then(() => setProgressError(false)).catch(() => setProgressError(true));
     }, 250);
@@ -222,7 +222,7 @@ function Reader({ id, chapter, pages, initialPage, prepared, preparing, prioriti
     </ReaderToolbar>
     {fullscreen.error && <p role="status" className="fixed inset-x-3 top-[72px] z-40 mx-auto max-w-lg rounded-xl border bg-card p-3 text-sm">{fullscreen.error} <button type="button" className="p-2 underline" onClick={fullscreen.dismissError}>Dismiss</button></p>}
     <div className="absolute inset-x-0 bottom-0" style={{ top: fullscreen.active ? 0 : 60 }}>
-      {ready && <ComicView ref={view} pages={pages} enhanced={upscaling.state.images} settings={settings} layout={layout} visiblePages={visiblePages} currentPage={currentPage} width={viewport.width} height={viewport.height - (fullscreen.active ? 0 : 60)} phone={viewport.phone} panelOpen={panel || bookmarksOpen || !!bookmarkEditor} turnDirection={turnDirection} onPage={setCurrentPage}
+      {ready && <ComicView ref={view} pages={pages} enhanced={upscaling.state.images} enhancedScale={upscaling.model?.scale ?? 1} settings={settings} layout={layout} visiblePages={visiblePages} currentPage={currentPage} width={viewport.width} height={viewport.height - (fullscreen.active ? 0 : 60)} phone={viewport.phone} panelOpen={panel || bookmarksOpen || !!bookmarkEditor} turnDirection={turnDirection} onPage={setCurrentPage}
         onScrollDirection={direction => { if (!viewport.phone) return; if (direction < 0) activity(); else if (!panel) setControls(false); }} onTap={onTap} onTurn={turn} onEnd={atEnd} autoRunning={settings.autoScroll > 0 && !autoPaused && pages[currentPage - 1].status !== "pending"} />}
     </div>
     {(progressError || (warning && !dismissWarning)) && <div role="status" className="fixed inset-x-3 top-[72px] z-30 mx-auto flex max-w-lg items-center gap-3 rounded-xl border bg-card p-3 text-xs shadow-lg"><span className="flex-1">{progressError ? "Reading progress could not be saved. Browser storage may be full." : warning}</span>{!progressError && <button type="button" onClick={() => setDismissWarning(true)} className="min-h-11 px-2 text-primary">Dismiss</button>}</div>}
@@ -250,7 +250,8 @@ function Reader({ id, chapter, pages, initialPage, prepared, preparing, prioriti
 }
 
 export default function ReadFilePage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ page?: string | string[] }> }) {
-  const { id } = use(params);
+  const { id: rawId } = use(params);
+  const id = decodeComicRouteId(rawId);
   const { page: requested } = use(searchParams);
   const requestedPage = typeof requested === "string" && /^\d+$/.test(requested) && Number.isSafeInteger(Number(requested)) && Number(requested) > 0 ? Number(requested) : undefined;
   const [retry, setRetry] = useState(0);

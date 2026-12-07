@@ -52,11 +52,12 @@ export function pairReaderPages(pages: readonly PageSize[], coverAlone: boolean,
   return spreads;
 }
 
-export function readerPageWidth(page: PageSize, fit: "width" | "height" | "original", availableWidth: number, availableHeight: number, zoom: number, noUpscale: boolean): number {
+export function readerPageWidth(page: PageSize, fit: "width" | "height" | "original", availableWidth: number, availableHeight: number, zoom: number, noUpscale: boolean, resolutionScale = 1): number {
   if (!(page.width > 0 && page.height > 0)) return 1;
-  const base = fit === "original" ? 1 : fit === "height" ? availableHeight / page.height : availableWidth / page.width;
+  const maxScale = Math.max(1, resolutionScale);
+  const base = fit === "original" ? maxScale : fit === "height" ? availableHeight / page.height : availableWidth / page.width;
   const scale = base * zoom / 100;
-  return Math.max(1, page.width * (noUpscale ? Math.min(1, scale) : scale));
+  return Math.max(1, page.width * (noUpscale ? Math.min(maxScale, scale) : scale));
 }
 
 /** Conservative edge scan: every sampled pixel must be uniform black/white.

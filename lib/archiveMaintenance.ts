@@ -34,13 +34,48 @@ async function run() {
       if (!row) return;
       if (!row.name && names.has(`${row.id}:${row.url}`)) await db.downloads.update(row.id, { name: names.get(`${row.id}:${row.url}`) });
       if (row.status !== 'completed') {
+        const isActiveWithoutLocks = (current: NonNullable<typeof row>) =>
+          current.status === 'in_progress' && !navigator.locks && !!current.updatedAt && Date.now() - current.updatedAt < 180_000;
+        if (isActiveWithoutLocks(row)) return;
+        // Without Web Locks, an older tab's in-progress row may lack updatedAt; stamp it once and wait for a later pass before reclaiming.
+        if (row.status === 'in_progress' && !navigator.locks && !row.updatedAt) {
+          const observed = await storageLock(() => db.transaction('rw', db.downloads, async () => {
+            const current = await db.downloads.get(row!.id);
+            if (!current || current.status !== 'in_progress' || current.token !== row!.token || current.updatedAt) return false;
+            await db.downloads.update(current.id, { updatedAt: Date.now() });
+            return true;
+          }));
+          if (observed) return;
+          row = await db.downloads.get(row.id);
+          if (!row || row.status === 'completed' || isActiveWithoutLocks(row)) return;
+        }
         if (row.previous) {
           const prior = row.previous;
-          await storageLock(() => db.downloads.put(prior));
+          const restored = await storageLock(() => db.transaction('rw', db.downloads, async () => {
+            const current = await db.downloads.get(row!.id);
+            if (!current || current.status === 'completed' || current.token !== row!.token || isActiveWithoutLocks(current)) return false;
+            await db.downloads.put(prior);
+            return true;
+          }));
+          if (!restored) return;
           if (opfs && row.pendingFile) await removeArchive(row.pendingFile);
           row = prior;
         } else {
-          if (row.backend !== 'opfs' || opfs) await namedLock(leaseKey(row.id), () => removeStored(row!));
+          if (row.backend !== 'opfs' || opfs) {
+            await namedLock(leaseKey(row.id), async () => {
+              const target = row!;
+              const removed = await storageLock(() => db.transaction('rw', db.downloads, db.comicDownloads, async () => {
+                const current = await db.downloads.get(target.id);
+                if (!current || current.status === 'completed' || current.token !== target.token || isActiveWithoutLocks(current)) return false;
+                await db.downloads.delete(target.id);
+                await db.comicDownloads.delete(target.id);
+                return true;
+              }));
+              if (!removed || !opfs) return;
+              if (target.archiveFile) await removeArchive(target.archiveFile);
+              if (target.pendingFile) await removeArchive(target.pendingFile);
+            });
+          }
           return;
         }
       }

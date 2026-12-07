@@ -5,14 +5,14 @@ import { croppedPageSize, readerCropBounds, readerPageWidth, type ReaderPage } f
 import type { ReaderSettings } from "@/lib/reader-settings";
 import styles from "./reader.module.css";
 
-function PageImage({ page, number, settings, availableWidth, availableHeight, eager, magnification, enhanced }: {
-  page: ReaderPage; number: number; settings: ReaderSettings; availableWidth: number; availableHeight: number; eager: boolean; magnification: number; enhanced?: string;
+function PageImage({ page, number, settings, availableWidth, availableHeight, eager, magnification, enhanced, enhancedScale = 1 }: {
+  page: ReaderPage; number: number; settings: ReaderSettings; availableWidth: number; availableHeight: number; eager: boolean; magnification: number; enhanced?: string; enhancedScale?: number;
 }) {
   const [failed, setFailed] = useState<string>();
   const source = enhanced && enhanced !== failed ? enhanced : page.url;
   const bounds = readerCropBounds(page, settings.crop, settings.cropTightness, settings.cropExtraHorizontal, settings.cropExtraVertical);
   const { width: croppedWidth, height: croppedHeight } = croppedPageSize(page, bounds);
-  const width = readerPageWidth({ width: croppedWidth, height: croppedHeight }, settings.fit, availableWidth, availableHeight, settings.zoom, settings.noUpscale) * magnification;
+  const width = readerPageWidth({ width: croppedWidth, height: croppedHeight }, settings.fit, availableWidth, availableHeight, settings.zoom, settings.noUpscale, source !== page.url ? enhancedScale : 1) * magnification;
   const height = width * croppedHeight / croppedWidth;
   const scale = width / croppedWidth;
   return <div className={`relative shrink-0 overflow-hidden ${settings.shadow ? "shadow-2xl" : ""}`} style={{ width, height }}>
@@ -33,6 +33,7 @@ export interface ComicViewHandle {
 interface Props {
   pages: ReaderPage[];
   enhanced?: ReadonlyMap<number, string>;
+  enhancedScale?: number;
   settings: ReaderSettings;
   layout: ReaderSettings["layout"];
   visiblePages: number[];
@@ -50,7 +51,7 @@ interface Props {
   autoRunning: boolean;
 }
 
-const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages, enhanced, settings, layout, visiblePages, currentPage, width, height, phone, panelOpen, turnDirection, onPage, onScrollDirection, onTap, onTurn, onEnd, autoRunning }, forwardedRef) {
+const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages, enhanced, enhancedScale = 1, settings, layout, visiblePages, currentPage, width, height, phone, panelOpen, turnDirection, onPage, onScrollDirection, onTap, onTurn, onEnd, autoRunning }, forwardedRef) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
   const [stageWidth, setStageWidth] = useState(width);
@@ -70,7 +71,7 @@ const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages,
   }, []);
   const pointerStart = useRef<{ id: number; x: number; y: number; time: number; scroll: number; left: number } | null>(null);
   const lastScroll = useRef(0);
-  const scrollAnchor = useRef({ page: currentPage, offset: 0 });
+  const scrollAnchor = useRef({ page: currentPage, offset: 0, height: 0 });
   const currentRef = useRef(currentPage);
   currentRef.current = currentPage;
   const callbacks = useRef({ onPage, onScrollDirection, onTurn, onEnd, panelOpen });
@@ -95,7 +96,7 @@ const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages,
       root.scrollLeft = 0;
       root.scrollTop = bottom ? root.scrollHeight : target.offsetTop - 16;
       lastScroll.current = root.scrollTop;
-      scrollAnchor.current = { page, offset: root.scrollTop - target.offsetTop };
+      scrollAnchor.current = { page, offset: root.scrollTop - target.offsetTop, height: target.offsetHeight };
     }
   }, [paged]);
   useImperativeHandle(forwardedRef, () => ({
@@ -122,23 +123,28 @@ const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages,
     root.scrollLeft += rect.left + rect.width * anchor.x - anchor.clientX;
     root.scrollTop += rect.top + rect.height * anchor.y - anchor.clientY;
     lastScroll.current = root.scrollTop;
-    scrollAnchor.current = { page: anchor.page, offset: root.scrollTop - target.offsetTop };
+    scrollAnchor.current = { page: anchor.page, offset: root.scrollTop - target.offsetTop, height: target.offsetHeight };
     zoomAnchor.current = undefined;
   }, [camera, jump]);
+  const enhancedKey = enhanced && enhancedScale > 1 ? [...enhanced.keys()].sort((a, b) => a - b).join(",") : "";
   useLayoutEffect(() => {
     if (paged) return;
     const root = scrollRef.current;
     const anchor = scrollAnchor.current;
     const target = pageRefs.current.get(anchor.page);
     if (root && target) {
-      // Background pages can replace estimated heights above the reader.
-      // Preserve the position within the page, rather than jumping as they arrive.
+      // Background pages or enhanced images can replace rendered heights above or on the anchor page.
+      // Preserve the fractional position within the page when its own height changes.
       const unhandledScroll = root.scrollTop - lastScroll.current;
-      root.scrollTop = target.offsetTop + anchor.offset + unhandledScroll;
-      scrollAnchor.current = { page: anchor.page, offset: root.scrollTop - target.offsetTop };
+      const nextHeight = target.offsetHeight;
+      const scaledOffset = anchor.height > 0 && nextHeight > 0 && anchor.height !== nextHeight
+        ? anchor.offset * (nextHeight / anchor.height)
+        : anchor.offset;
+      root.scrollTop = target.offsetTop + scaledOffset + unhandledScroll;
+      scrollAnchor.current = { page: anchor.page, offset: root.scrollTop - target.offsetTop, height: nextHeight };
       lastScroll.current = root.scrollTop;
     }
-  }, [pages, paged]);
+  }, [pages, paged, enhancedKey, enhancedScale]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -160,7 +166,7 @@ const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages,
           else break;
         }
         const target = pageRefs.current.get(page);
-        if (target) scrollAnchor.current = { page, offset: root.scrollTop - target.offsetTop };
+        if (target) scrollAnchor.current = { page, offset: root.scrollTop - target.offsetTop, height: target.offsetHeight };
         callbacks.current.onPage(page);
         if (!cameraRef.current.active && delta > 3 && root.scrollTop + root.clientHeight >= root.scrollHeight - 2 && !callbacks.current.panelOpen) callbacks.current.onEnd();
       });
@@ -263,7 +269,7 @@ const ComicView = forwardRef<ComicViewHandle, Props>(function ComicView({ pages,
           {page.status || spreadPending ? <div aria-label={`Page ${number}`} aria-busy={page.status === "pending" || spreadPending}
             className="flex items-center justify-center bg-background/60 text-sm text-muted-foreground" style={{ width: placeholderWidth, height: placeholderWidth * page.height / page.width }}>
             {page.status === "error" ? "This page could not be read." : "Preparing page…"}
-          </div> : <PageImage enhanced={enhanced?.get(number)} page={page} number={number} settings={settings} availableWidth={pageWidth} availableHeight={availableHeight} eager={paged || Math.abs(number - currentPage) < 3} magnification={magnification} />}
+          </div> : <PageImage enhanced={enhanced?.get(number)} enhancedScale={enhancedScale} page={page} number={number} settings={settings} availableWidth={pageWidth} availableHeight={availableHeight} eager={paged || Math.abs(number - currentPage) < 3} magnification={magnification} />}
         </div>;
       })}
     </div>

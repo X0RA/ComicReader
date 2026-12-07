@@ -9,10 +9,10 @@ const app = 'comic-reader-app-';
 const runtime = 'comic-reader-upscale-runtime-';
 const assets = ['/offline/new/upscale-runtime/worker.js', '/offline/new/upscale-runtime/runtime.wasm'];
 
-function workerFixture() {
+function workerFixture({ failRuntime = false, runtimeStatus = 200, failKeys = false, failPut = false } = {}) {
   const stores = new Map(), handlers = new Map(), fetched = [];
   const caches = {
-    keys: async () => [...stores.keys()],
+    keys: async () => { if (failKeys) throw new Error('storage error'); return [...stores.keys()]; },
     delete: name => stores.delete(name),
     async open(name) {
       if (!stores.has(name)) stores.set(name, new Set());
@@ -20,7 +20,11 @@ function workerFixture() {
       return {
         keys: async () => [...urls],
         match: async url => urls.has(new URL(url, origin).pathname) ? new Response('cached') : undefined,
-        addAll: async requests => requests.forEach(request => urls.add(new URL(request.url, origin).pathname)),
+        put: async url => { if (failPut) throw new Error('quota exceeded'); urls.add(new URL(url, origin).pathname); },
+        addAll: async requests => {
+          if (failRuntime && name.startsWith(runtime)) throw new Error('quota exceeded');
+          requests.forEach(request => urls.add(new URL(request.url, origin).pathname));
+        },
       };
     },
   };
@@ -31,8 +35,16 @@ function workerFixture() {
     Request: class { constructor(path) { this.url = new URL(path, origin).href; } },
     URL, Response, AbortSignal, setTimeout, clearTimeout, caches,
     fetch: async request => {
-      fetched.push(request.url);
-      return request.mode === 'navigate' ? new Response('online', { headers: { 'x-comic-reader': '1' } }) : Response.error();
+      const target = typeof request === 'string' ? new URL(request, origin).href : request.url;
+      fetched.push(target);
+      const pathname = new URL(target).pathname;
+      if (typeof request !== 'string' && request.mode === 'navigate') return new Response('online', { headers: { 'x-comic-reader': '1' } });
+      if (pathname.startsWith('/offline/new/upscale-runtime/')) {
+        if (failRuntime) throw new Error('quota exceeded');
+        return new Response('runtime', { status: runtimeStatus });
+      }
+      if (pathname.startsWith('/upscale-runtime/')) return new Response('live-runtime', { status: 200 });
+      return Response.error();
     },
   });
   function dispatch(type, event = {}) {
@@ -73,4 +85,34 @@ test('only the matching tab and route consume the offline navigation shortcut', 
   assert.equal(await navigate('tab-a', '/read/a?page=2'), 'cached');
   assert.equal(fetched.length, before);
   assert.equal(await navigate('tab-a', '/read/a?page=2'), 'online');
+});
+
+test('online /upscale-runtime requests hit the prepared UPSCALE_CACHE and runtime install failure never aborts app precache', async () => {
+  const { dispatch, fetched, stores } = workerFixture();
+  stores.set(runtime + 'new', new Set(assets));
+  const response = await dispatch('fetch', { request: { mode: 'cors', url: origin + '/upscale-runtime/worker.js', method: 'GET', headers: new Headers() } });
+  assert.equal(await response.text(), 'cached');
+  assert.equal(fetched.length, 0);
+
+  const failing = workerFixture({ failRuntime: true });
+  failing.stores.set(runtime + 'previous', new Set(['/offline/previous/upscale-runtime/worker.js']));
+  await failing.dispatch('install');
+  assert.ok(failing.stores.has(app + 'new'));
+
+  // Cache enumeration failure inside hasSavedUpscaler() also leaves APP_CACHE intact.
+  const brokenKeys = workerFixture({ failKeys: true });
+  await brokenKeys.dispatch('install');
+  assert.ok(brokenKeys.stores.has(app + 'new'));
+
+  // An old SW whose versioned directory returned 404 falls back to live /upscale-runtime/* without caching under old key.
+  const staleDeploy = workerFixture({ runtimeStatus: 404 });
+  const fallback = await staleDeploy.dispatch('fetch', { request: { mode: 'cors', url: origin + '/upscale-runtime/worker.js', method: 'GET', headers: new Headers() } });
+  assert.equal(await fallback.text(), 'live-runtime');
+  assert.equal(staleDeploy.stores.get(runtime + 'new')?.size ?? 0, 0);
+
+  // UPSCALE_PREPARE reports ready: false if cache.put() fails (e.g. quota exceeded).
+  const fullStorage = workerFixture({ failPut: true });
+  let reply;
+  await fullStorage.dispatch('message', { data: { type: 'UPSCALE_PREPARE' }, ports: [{ postMessage: msg => { reply = msg; } }] });
+  assert.equal(reply.ready, false);
 });

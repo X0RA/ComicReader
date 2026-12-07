@@ -370,3 +370,40 @@ test('an unavailable replacement URL preserves the readable download', async ({ 
     return { size, saved: (await s.db.downloads.get('existing')).url };
   })).toEqual({ size: expect.any(Number), saved: '/comic.cbz' });
 });
+
+test('in-place archive replacement with a new catalog size re-downloads and early abort still updates lastAccessedAt', async ({ page }) => {
+  let version = 1;
+  let smallSize = 0, largeSize = 0;
+  await page.route('**/replaceable.cbz', async route => {
+    const response = await route.fetch({ url: version === 1 ? 'http://127.0.0.1:4319/comic.cbz' : 'http://127.0.0.1:4319/large.cbz' });
+    const body = await response.body();
+    if (version === 1) smallSize = body.length; else largeSize = body.length;
+    await route.fulfill({ status: 200, headers: { 'Content-Length': String(body.length) }, body });
+  });
+  await page.evaluate(() => window.storageTest.downloadComic({ id: 'rep', url: '/replaceable.cbz' }));
+  expect(smallSize).toBeGreaterThan(0);
+  version = 2;
+  const updated = await page.evaluate(async expected => {
+    const s = window.storageTest;
+    await s.db.downloads.update('rep', { lastAccessedAt: 1000 });
+    const size = await s.withArchive({ id: 'rep', url: '/replaceable.cbz', size: expected }, async (blob: Blob) => blob.size);
+    await s.db.downloads.update('rep', { lastAccessedAt: 1000 });
+    try { await s.withArchive({ id: 'rep', url: '/replaceable.cbz', size: expected }, async () => { throw new Error('early-exit'); }); } catch {}
+    return { size, lastAccessedAt: (await s.db.downloads.get('rep')).lastAccessedAt };
+  }, smallSize + 2 * 1024 * 1024);
+  expect(updated.size).toBe(largeSize);
+  expect(updated.size).toBeGreaterThan(smallSize);
+  expect(updated.lastAccessedAt).toBeGreaterThan(1000);
+});
+
+test('maintenance without Web Locks preserves recently active in_progress transfers', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const s = window.storageTest;
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
+    await s.db.downloads.put({ id: 'active', url: '/comic.cbz', backend: 'idb', status: 'in_progress', progress: 10, updatedAt: Date.now() });
+    await s.db.downloads.put({ id: 'stale', url: '/comic.cbz', backend: 'idb', status: 'in_progress', progress: 10, updatedAt: Date.now() - 200_000 });
+    await s.maintainArchives();
+    return { active: !!(await s.db.downloads.get('active')), stale: !!(await s.db.downloads.get('stale')) };
+  });
+  expect(result).toEqual({ active: true, stale: false });
+});

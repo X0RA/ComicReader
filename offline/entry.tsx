@@ -16,7 +16,8 @@ function route() {
   let page;
   try {
     if (path.startsWith("/read/")) {
-      const id = decodeURIComponent(path.slice(6));
+      const id = path.slice(6);
+      decodeURIComponent(id);
       const query = new URLSearchParams(location.search);
       page = <Reader params={Promise.resolve({ id })} searchParams={Promise.resolve({ page: query.get("page") ?? undefined })} />;
     } else if (path === "/bookmarks") page = <Bookmarks />;

@@ -11,13 +11,13 @@ export function useUpscaling(pages: ReaderPage[], visible: number[], settings: R
   const model = selectedUpscaleModel(settings);
   const queue = useRef<UpscaleQueue | undefined>(undefined);
   const [state, setState] = useState(EMPTY);
-  const latest = useRef({ pages, visible, ahead: settings.upscaleAhead });
-  latest.current = { pages, visible, ahead: settings.upscaleAhead };
+  const latest = useRef({ pages, visible, ahead: settings.upscaleAhead, phone });
+  latest.current = { pages, visible, ahead: settings.upscaleAhead, phone };
   useEffect(() => {
     setState(EMPTY);
     if (!model) return;
     let alive = true;
-    const instance = new UpscaleQueue(model, settings.upscaleJobs, (phone ? 384 : 768) * 1024 ** 2, {
+    const instance = new UpscaleQueue(model, settings.upscaleJobs, (latest.current.phone ? 384 : 768) * 1024 ** 2, {
       check: checkUpscaleSupport,
       load: (signal, progress) => loadUpscaleModel(model, signal, progress),
       worker: weights => new BrowserUpscaleWorker(model, weights),
@@ -34,7 +34,8 @@ export function useUpscaling(pages: ReaderPage[], visible: number[], settings: R
     instance.setAhead(latest.current.ahead);
     instance.update(latest.current.pages, latest.current.visible);
     return () => { alive = false; instance.dispose(); queue.current = undefined; };
-  }, [model, settings.upscaleJobs, phone]);
+  }, [model, settings.upscaleJobs]);
+  useEffect(() => { queue.current?.setBudget((phone ? 384 : 768) * 1024 ** 2); }, [phone]);
   useEffect(() => { queue.current?.setAhead(settings.upscaleAhead); }, [settings.upscaleAhead]);
   const visibleKey = visible.join(",");
   useEffect(() => { queue.current?.update(pages, latest.current.visible); }, [pages, visibleKey]);

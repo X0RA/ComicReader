@@ -1,5 +1,6 @@
 import { db, type ComicBookmark, type ReadComic, type LastRead } from "./dexieDB";
 import { parseReaderSettings, READER_SETTINGS_KEY, type ReaderSettings } from "./reader-settings";
+import { DEFAULT_SOURCE_ID, getLegacySourceMappings, getSources, normalizeSourceUrl, resolveSourceIdForUrl, type CatalogSource } from "./sources";
 
 export const MAX_BACKUP_BYTES = 10 * 1024 ** 2;
 export const MAX_IMPORT_TOKEN = 128_000;
@@ -11,6 +12,7 @@ export interface ReaderBackup {
   bookmarks: ComicBookmark[];
   progress: ReadComic[];
   navigation: { lastComic?: LastRead; lastFolder?: LastRead };
+  sources?: CatalogSource[];
 }
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid backup object.");
@@ -55,9 +57,19 @@ export function validateBackup(input: unknown): ReaderBackup {
     return { id: text(row.id, "comic ID", MAX_BACKUP_BYTES), status: row.status as ReadComic["status"], lastPage, totalPages };
   });
   const nav = object(data.navigation ?? {});
+  let sources: CatalogSource[] | undefined;
+  if (data.sources !== undefined) {
+    sources = list(data.sources).map(value => {
+      const row = object(value);
+      const id = text(row.id, "source ID", MAX_BACKUP_BYTES);
+      if (id === DEFAULT_SOURCE_ID) throw new Error("Invalid source ID in backup.");
+      return { id, name: text(row.name, "source name", MAX_BACKUP_BYTES), url: normalizeSourceUrl(text(row.url, "source URL", MAX_BACKUP_BYTES)) };
+    });
+  }
   return { format: "comic-reader-backup", version: 1, exportedAt,
     settings: { reader: parseReaderSettings(JSON.stringify(reader), false), theme: settings.theme as ReaderBackup["settings"]["theme"] },
-    bookmarks, progress, navigation: { lastComic: position(nav.lastComic), lastFolder: position(nav.lastFolder) } };
+    bookmarks, progress, navigation: { lastComic: position(nav.lastComic), lastFolder: position(nav.lastFolder) },
+    ...(sources ? { sources } : {}) };
 }
 export function parseBackup(json: string): ReaderBackup {
   if (new TextEncoder().encode(json).byteLength > MAX_BACKUP_BYTES) throw new Error("Backup is too large (10 MiB maximum).");
@@ -89,7 +101,59 @@ export async function exportBackup(phone = false): Promise<ReaderBackup> {
     progress: (await db.readComics.toArray()).map(savedProgress),
     navigation: { lastComic: latest(await db.lastReadComic.toArray()), lastFolder: latest(await db.lastFolder.toArray()) },
   }));
-  return parseBackup(JSON.stringify({ format: "comic-reader-backup", version: 1, exportedAt: new Date().toISOString(), settings: { reader, theme }, ...snapshot }));
+  const extraSources: CatalogSource[] = [];
+  const exportedSourceIds = new Set<string>();
+  for (const source of getSources()) {
+    if (source.id === DEFAULT_SOURCE_ID || !source.id.trim()) continue;
+    try {
+      const url = normalizeSourceUrl(source.url);
+      extraSources.push({ id: source.id, name: source.name.trim() || new URL(url).hostname, url });
+      exportedSourceIds.add(source.id);
+    } catch { /* Skip corrupt or non-HTTP local source entries during export. */ }
+  }
+  const referencedIds = new Set<string>();
+  const recordPrefix = (id: string | undefined, folder = false) => {
+    if (!id) return;
+    if (folder && id.startsWith("source:")) { referencedIds.add(id.slice("source:".length)); return; }
+    const colon = id.indexOf(":");
+    if (colon > 0) referencedIds.add(id.slice(0, colon));
+  };
+  for (const row of snapshot.bookmarks) recordPrefix(row.comicId);
+  for (const row of snapshot.progress) recordPrefix(row.id);
+  recordPrefix(snapshot.navigation.lastComic?.id);
+  recordPrefix(snapshot.navigation.lastFolder?.id, true);
+  for (const legacy of getLegacySourceMappings()) {
+    if (referencedIds.has(legacy.id) && !exportedSourceIds.has(legacy.id)) {
+      extraSources.push(legacy);
+      exportedSourceIds.add(legacy.id);
+    }
+  }
+  return parseBackup(JSON.stringify({ format: "comic-reader-backup", version: 1, exportedAt: new Date().toISOString(), settings: { reader, theme }, ...snapshot, ...(extraSources.length ? { sources: extraSources } : {}) }));
+}
+function sourceIdRemap(sources?: CatalogSource[]): Map<string, string> {
+  const remap = new Map<string, string>();
+  if (!sources?.length) return remap;
+  const localByUrl = new Map<string, string>();
+  for (const source of getSources()) {
+    if (source.id === DEFAULT_SOURCE_ID) continue;
+    try { localByUrl.set(normalizeSourceUrl(source.url), source.id); } catch { /* ignore invalid local URL */ }
+  }
+  for (const source of sources) {
+    const target = localByUrl.get(source.url) ?? resolveSourceIdForUrl(source.url);
+    if (target !== source.id) remap.set(source.id, target);
+  }
+  return remap;
+}
+function remapId(id: string, remap: Map<string, string>, folder = false): string {
+  if (!remap.size) return id;
+  if (folder && id.startsWith("source:")) {
+    const target = remap.get(id.slice("source:".length));
+    return target ? `source:${target}` : id;
+  }
+  const colon = id.indexOf(":");
+  if (colon <= 0) return id;
+  const target = remap.get(id.slice(0, colon));
+  return target ? `${target}:${id.slice(colon + 1)}` : id;
 }
 function mergeProgress(a: ReadComic | undefined, b: ReadComic): ReadComic {
   if (!a) return b;
@@ -102,6 +166,11 @@ function mergeProgress(a: ReadComic | undefined, b: ReadComic): ReadComic {
 export interface ImportResult { bookmarksAdded: number; bookmarksKept: number; progressUpdated: number }
 export async function importBackup(input: unknown): Promise<ImportResult> {
   const backup = validateBackup(input);
+  const remap = sourceIdRemap(backup.sources);
+  const bookmarks = backup.bookmarks.map(row => ({ ...row, comicId: remapId(row.comicId, remap) }));
+  const progress = backup.progress.map(row => ({ ...row, id: remapId(row.id, remap) }));
+  const lastComic = backup.navigation.lastComic ? { ...backup.navigation.lastComic, id: remapId(backup.navigation.lastComic.id, remap) } : undefined;
+  const lastFolder = backup.navigation.lastFolder ? { ...backup.navigation.lastFolder, id: remapId(backup.navigation.lastFolder.id, remap, true) } : undefined;
   const result: ImportResult = { bookmarksAdded: 0, bookmarksKept: 0, progressUpdated: 0 };
   let previous: (string | null)[] = [];
   const next = [JSON.stringify(backup.settings.reader), backup.settings.theme];
@@ -111,7 +180,7 @@ export async function importBackup(input: unknown): Promise<ImportResult> {
     await db.transaction("rw", [db.bookmarks, db.readComics, db.lastReadComic, db.lastFolder], async () => {
       // Compound primary keys make repeat imports and simultaneous tabs idempotent.
       const seen = new Set<string>();
-      for (const bookmark of backup.bookmarks) {
+      for (const bookmark of bookmarks) {
         const key = JSON.stringify([bookmark.comicId, bookmark.page]);
         if (seen.has(key)) continue;
         seen.add(key);
@@ -119,14 +188,14 @@ export async function importBackup(input: unknown): Promise<ImportResult> {
         else { await db.bookmarks.add(bookmark); result.bookmarksAdded++; }
       }
       const merged = new Map<string, ReadComic>();
-      for (const row of backup.progress) merged.set(row.id, mergeProgress(merged.get(row.id), row));
+      for (const row of progress) merged.set(row.id, mergeProgress(merged.get(row.id), row));
       for (const row of merged.values()) {
         const existing = await db.readComics.get(row.id), next = mergeProgress(existing && savedProgress(existing), row);
         if (!existing || existing.status !== next.status || existing.lastPage !== next.lastPage || existing.totalPages !== next.totalPages) {
           await db.readComics.put(next); result.progressUpdated++;
         }
       }
-      for (const [table, incoming] of [[db.lastReadComic, backup.navigation.lastComic], [db.lastFolder, backup.navigation.lastFolder]] as const) {
+      for (const [table, incoming] of [[db.lastReadComic, lastComic], [db.lastFolder, lastFolder]] as const) {
         const existing = latest(await table.toArray());
         if (incoming && (!existing || incoming.timestamp > existing.timestamp)) { await table.clear(); await table.put(incoming); }
       }

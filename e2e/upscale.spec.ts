@@ -33,9 +33,9 @@ test('queue is manual, prioritizes the current spread, pauses and cancels obsole
   expect(result.before).toEqual({ loads: 0, calls: 0 });
   expect(result.first).toEqual([10, 11]);
   expect(result.paused).toEqual({ status: 'paused', calls: 2, ready: [10] });
-  expect(result.afterJump).toEqual([10, 11, 23]);
+  expect(result.afterJump).toEqual([10, 11, 23, 24]);
   expect(result.afterStop).toEqual({ calls: result.stopped, ready: 0 });
-  expect(result.disposed).toBe(2); expect(result.released).toBe(1);
+  expect(result.disposed).toBe(3); expect(result.released).toBe(1);
 });
 
 test('nearby buffer fills then waits; moving forward frees old pages and continues', async ({ page }) => {
@@ -208,4 +208,95 @@ test('saved render-ahead preference keeps zero, defaults old settings, and clamp
     return [null, '{}', '{"upscaleAhead":0}', '{"upscaleAhead":19}', '{"upscaleAhead":99}', '{"upscaleAhead":-3}', '{"upscaleAhead":3.9}', '{"upscaleAhead":"20"}'].map(raw => parse(raw, false).upscaleAhead);
   });
   expect(result).toEqual([8, 8, 0, 19, 32, 0, 3, 8]);
+});
+
+test('jumping far ahead preempts obsolete prefetch renders and budget changes preserve active session', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { UpscaleQueue, UPSCALE_MODELS } = window.upscaleTest;
+    const pages = Array.from({ length: 40 }, (_, i) => ({ url: String(i + 1), width: 100, height: 150 }) as ReaderPage);
+    const calls: { page: number; resolve: (value: RenderResult) => void; reject: (error: Error) => void }[] = [];
+    let state!: UpscaleState, disposed = 0, released = 0;
+    const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+    const queue = new UpscaleQueue(UPSCALE_MODELS.find(m => m.id === 'anime4k-a')!, 1, 768 * 1024 ** 2, {
+      check: async () => {}, load: async () => ({ data: new ArrayBuffer(0) }),
+      worker: () => {
+        let rejectActive: ((error: Error) => void) | undefined;
+        return {
+          render: url => new Promise((resolve, reject) => { rejectActive = reject; calls.push({ page: +url, resolve, reject }); }),
+          dispose: () => { disposed++; rejectActive?.(new DOMException('Stopped', 'AbortError')); },
+        };
+      },
+      decode: async result => ({ url: `enhanced:${result.duration}`, bytes: 1000, release: () => { released++; } }),
+      publish: value => { state = value; },
+    });
+    queue.update(pages, [1]);
+    await queue.start();
+    calls[0].resolve({ blob: new Blob(), width: 200, height: 300, duration: 1 });
+    await tick();
+    // Page 2 is now prefetching on the only worker slot.
+    const prefetching = calls.map(c => c.page);
+    queue.update(pages, [30]);
+    await tick();
+    const afterJump = { calls: calls.map(c => c.page), status: state.status, disposed };
+    calls[2].resolve({ blob: new Blob(), width: 200, height: 300, duration: 30 });
+    await tick();
+    // Changing budget (desktop <-> phone width) must keep page 30 cached and session alive.
+    queue.setBudget(384 * 1024 ** 2);
+    const afterBudget = { status: state.status, ready: [...state.images.keys()] };
+    queue.dispose();
+    return { prefetching, afterJump, afterBudget, released };
+  });
+  expect(result.prefetching).toEqual([1, 2]);
+  expect(result.afterJump).toEqual({ calls: [1, 2, 30], status: 'running', disposed: 1 });
+  expect(result.afterBudget.ready).toEqual([30]);
+  expect(['running', 'waiting']).toContain(result.afterBudget.status);
+  expect(result.released).toBe(2);
+});
+
+test('short forward jump preempts behind-reader prefetch and budget growth retries budget-rejected pages', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { UpscaleQueue, UPSCALE_MODELS } = window.upscaleTest;
+    const pages = Array.from({ length: 10 }, (_, i) => ({ url: String(i + 1), width: 100, height: 150 }) as ReaderPage);
+    const calls: { page: number; resolve: (value: RenderResult) => void }[] = [];
+    let disposed = 0, state!: UpscaleState;
+    const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+    const queue = new UpscaleQueue(UPSCALE_MODELS.find(m => m.id === 'anime4k-a')!, 1, 768 * 1024 ** 2, {
+      check: async () => {}, load: async () => ({ data: new ArrayBuffer(0) }),
+      worker: () => {
+        let rejectActive: ((error: Error) => void) | undefined;
+        return {
+          render: url => new Promise((resolve, reject) => { rejectActive = reject; calls.push({ page: +url, resolve }); }),
+          dispose: () => { disposed++; rejectActive?.(new DOMException('Stopped', 'AbortError')); },
+        };
+      },
+      decode: async result => ({ url: `enhanced:${result.duration}`, bytes: 1000, release: () => {} }),
+      publish: value => { state = value; },
+    });
+    queue.update(pages, [1]); await queue.start();
+    calls[0].resolve({ blob: new Blob(), width: 200, height: 300, duration: 1 }); await tick();
+    // Page 2 is prefetching; jump to page 4 (page 2 is still in [first - 2, last], but behind reader).
+    queue.update(pages, [4]); await tick();
+    const afterShortJump = { calls: calls.map(c => c.page), disposed };
+    queue.dispose();
+
+    // Budget growth retries a page that failed the 384 MiB phone budget.
+    let retried = 0;
+    const growth = new UpscaleQueue(UPSCALE_MODELS.find(m => m.id === 'anime-sharp')!, 1, 384 * 1024 ** 2, {
+      check: async () => {}, load: async () => ({ data: new ArrayBuffer(0) }),
+      worker: () => ({ render: async () => { retried++; return { blob: new Blob(), width: 4000, height: 3200, duration: 1 }; }, dispose: () => {} }),
+      decode: async () => ({ url: 'ok', bytes: 1000, release: () => {} }),
+      publish: value => { state = value; },
+    });
+    growth.update([{ url: 'big', width: 2500, height: 2000 } as ReaderPage], [1]);
+    await growth.start(); await tick();
+    const rejectedSmall = { retried, message: state.message };
+    growth.setBudget(768 * 1024 ** 2); await tick();
+    const afterGrowth = { retried, ready: [...state.images.keys()], message: state.message };
+    growth.dispose();
+    return { afterShortJump, rejectedSmall, afterGrowth };
+  });
+  expect(result.afterShortJump).toEqual({ calls: [1, 2, 4], disposed: 1 });
+  expect(result.rejectedSmall.retried).toBe(0);
+  expect(result.rejectedSmall.message).toContain('too large');
+  expect(result.afterGrowth).toEqual({ retried: 1, ready: [1], message: undefined });
 });

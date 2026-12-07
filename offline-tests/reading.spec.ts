@@ -1,6 +1,7 @@
 import { test, expect } from '../e2e/storage-context';
 import type { BrowserContext } from '@playwright/test';
 import { build } from 'esbuild';
+import JSZip from 'jszip';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -207,4 +208,71 @@ for (const offline of [false, true]) test(`native fullscreen spans chapter turns
   await leave.press('Enter');
   await expect(page.locator('[data-offline-status]')).toBeVisible();
   await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
+});
+
+test('comics from an added catalog source open via their percent-encoded namespaced route both online and offline', async ({ page, context }) => {
+  const zip = new JSZip();
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  zip.file('page1.png', png);
+  zip.file('page2.png', png);
+  const archive = await zip.generateAsync({ type: 'nodebuffer' });
+
+  await context.route('https://comic.xora.space/contents.json', route => route.fulfill({
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+    body: JSON.stringify([]),
+  }));
+  await context.route('http://extra.example/contents.json', route => route.fulfill({
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+    body: JSON.stringify({
+      id: '0',
+      name: 'root',
+      type: 'folder',
+      children: [{
+        id: 'series-folder',
+        name: 'Extra Series',
+        type: 'folder',
+        children: [{
+          id: '98956968eddba4e70df7a3e74cef97ef',
+          name: 'Extra Series v01.cbz',
+          type: 'file',
+          size: archive.length,
+          extension: 'cbz',
+          link: 'http://extra.example/files/extra-v01.cbz',
+        }],
+      }],
+    }),
+  }));
+  await context.route('http://extra.example/files/extra-v01.cbz', route => route.fulfill({
+    status: 200,
+    headers: { 'Content-Type': 'application/x-cbr', 'Content-Length': String(archive.length), 'Access-Control-Allow-Origin': '*' },
+    body: archive,
+  }));
+
+  await page.getByLabel('Catalog URL').fill('http://extra.example/contents.json');
+  await page.getByLabel('Name (optional)').fill('Local Server');
+  await page.getByRole('button', { name: 'Add source' }).click();
+  await expect(page.getByText('http://extra.example/contents.json')).toBeVisible();
+
+  await page.getByRole('link', { name: 'Library', exact: true }).click();
+  await page.getByRole('button', { name: 'Local Server' }).click();
+  await page.getByRole('button', { name: 'Extra Series' }).click();
+  const link = page.getByRole('link', { name: /Extra Series/ });
+  const href = await link.getAttribute('href');
+  expect(href).toMatch(/^\/read\/[0-9a-f]+%3A98956968eddba4e70df7a3e74cef97ef$/);
+  await link.click();
+
+  await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
+  await expect.poll(() => page.locator('img').first().evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+
+  // Direct load of the encoded URL in the online Next.js app must also resolve the chapter.
+  await page.reload();
+  await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
+
+  // Offline shell must decode the same encoded URL once without double-decoding.
+  await disconnect(context);
+  await page.goto(href!);
+  await expect(page.locator('html')).toHaveAttribute('data-offline-app', 'true');
+  await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
 });

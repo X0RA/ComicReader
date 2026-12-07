@@ -3,7 +3,9 @@ import { clearUpscaleModels } from "./upscale/model-cache";
 import { db, DownloadRecord } from './dexieDB';
 import { archiveDirectory, openArchive, removeArchive, storageLock, supportsOPFS, verifyZip, writeArchive, uniqueId, namedLock, tryLock, writerKey, leaseKey } from './archiveStore';
 
-export interface ComicSource { id: string; url: string; name?: string }
+export interface ComicSource { id: string; url: string; name?: string; size?: number }
+const matchesSource = (row: DownloadRecord, comic: ComicSource) =>
+  isOfflineReading() || (row.url === comic.url && (!comic.size || (row.catalogSize ?? row.fileSize) === comic.size));
 export class ArchiveUnavailableError extends Error {}
 export const isUnavailable = (error: unknown) => error instanceof ArchiveUnavailableError || (error instanceof DOMException && error.name === 'NotFoundError');
 let channel: BroadcastChannel | undefined;
@@ -56,10 +58,10 @@ export async function enforceBudget(protectedId?: string) {
     }));
   }
 }
-async function fetchHeaders(url: string, signal: AbortSignal, maxRetries = 2) {
+async function fetchHeaders(url: string, signal: AbortSignal, maxRetries = 2, revalidate = false) {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
-    try { return await fetch(url, { signal }); }
+    try { return await fetch(url, { signal, ...(revalidate ? { cache: 'no-cache' } : {}) }); }
     catch (error) {
       if (signal.aborted || attempt === maxRetries) throw error;
       await new Promise<void>((resolve, reject) => {
@@ -76,23 +78,32 @@ async function transfer(comic: ComicSource, item: Transfer) {
   // Fast path avoids waiting for a migration of an already readable archive.
   const cached = await namedLock(leaseKey(comic.id), async () => {
     const row = await db.downloads.get(comic.id);
-    if (row?.status !== 'completed' || (row.url !== comic.url && !isOfflineReading())) return false;
+    if (row?.status !== 'completed' || !matchesSource(row, comic)) return false;
     try { await readStored(row); return true; } catch (error) { if (!isUnavailable(error)) throw error; return false; }
   }, 'shared', signal);
   if (cached) return;
   await namedLock(writerKey(comic.id), async () => {
     signal.throwIfAborted();
     const saved = await db.downloads.get(comic.id);
-    if (saved?.status === 'completed' && (saved.url === comic.url || isOfflineReading())) {
+    if (saved?.status === 'completed' && matchesSource(saved, comic)) {
       try { await readStored(saved); return; } catch (error) { if (!isUnavailable(error)) throw error; }
     }
     if (isOfflineReading()) throw new Error('This comic is not downloaded on this device. Connect to the internet and download it first.');
     const backend = await supportsOPFS() ? 'opfs' : 'idb';
     const token = uniqueId();
     const pendingFile = backend === 'opfs' ? `${token}.cbz` : undefined;
-    await storageLock(() => db.downloads.put({ ...comic, backend, token, pendingFile, archiveFile: saved?.archiveFile, previous: saved?.status === 'completed' ? saved : undefined, status: 'in_progress', progress: 0 }));
+    const { size: _expectedSize, ...recordBase } = comic;
+    await storageLock(() => db.downloads.put({ ...recordBase, backend, token, pendingFile, archiveFile: saved?.archiveFile, previous: saved?.status === 'completed' ? saved : undefined, status: 'in_progress', progress: 0, updatedAt: Date.now() }));
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     let published = false;
+    if (!navigator.locks) {
+      heartbeat = setInterval(() => {
+        void db.downloads.where('id').equals(comic.id).modify(row => {
+          if (row.token === token && row.status === 'in_progress') row.updatedAt = Date.now();
+        }).catch(() => {});
+      }, 15_000);
+    }
     const watchdog = (ms: number) => {
       clearTimeout(timer);
       timer = setTimeout(() => controller.abort(new Error('Download stalled. Please try again.')), ms);
@@ -100,7 +111,7 @@ async function transfer(comic: ComicSource, item: Transfer) {
     try {
       const hasFallback = saved?.status === 'completed';
       watchdog(hasFallback ? 10_000 : 90_000);
-      const response = await fetchHeaders(comic.url, signal, hasFallback ? 0 : 2);
+      const response = await fetchHeaders(comic.url, signal, hasFallback ? 0 : 2, hasFallback);
       if (!response.ok || !response.body) throw new Error(`Download failed (${response.status}).`);
       const total = Number(response.headers.get('Content-Length')) || 0;
       if (item.background) {
@@ -116,7 +127,7 @@ async function transfer(comic: ComicSource, item: Transfer) {
           received += chunk.byteLength;
           if (Date.now() - lastUpdate > 500) {
             lastUpdate = Date.now();
-            await db.downloads.update(comic.id, { receivedBytes: received, progress: total ? Math.min(99, received / total * 100) : 0 }).catch(() => {});
+            await db.downloads.update(comic.id, { receivedBytes: received, progress: total ? Math.min(99, received / total * 100) : 0, updatedAt: Date.now() }).catch(() => {});
           }
           output.enqueue(chunk);
         }
@@ -125,6 +136,9 @@ async function transfer(comic: ComicSource, item: Transfer) {
       clearTimeout(timer);
       signal.throwIfAborted();
       if (blob.size !== received || (total && received < total)) throw new Error('The download was truncated.');
+      if (saved?.status === 'completed' && saved.url === comic.url && comic.size && blob.size === saved.fileSize && blob.size !== comic.size) {
+        throw new Error('The updated archive is not yet available.');
+      }
       await verifyZip(blob);
       await namedLock(leaseKey(comic.id), () => storageLock(async () => {
         signal.throwIfAborted();
@@ -138,9 +152,9 @@ async function transfer(comic: ComicSource, item: Transfer) {
         }
         await db.transaction('rw', db.downloads, db.comicDownloads, async () => {
           if ((await db.downloads.get(comic.id))?.token !== token) throw new Error('Download cancelled.');
-          if (backend === 'idb') await db.comicDownloads.put({ ...comic, data: blob, status: 'completed', progress: 100, fileSize: blob.size });
+          if (backend === 'idb') await db.comicDownloads.put({ ...recordBase, data: blob, status: 'completed', progress: 100, fileSize: blob.size });
           else await db.comicDownloads.delete(comic.id);
-          await db.downloads.put({ ...comic, backend, token, archiveFile: pendingFile, status: 'completed', progress: 100, fileSize: blob.size, receivedBytes: received, downloadedAt: Date.now(), lastAccessedAt: Date.now() });
+          await db.downloads.put({ ...recordBase, backend, token, archiveFile: pendingFile, status: 'completed', progress: 100, fileSize: blob.size, catalogSize: comic.size || undefined, receivedBytes: received, downloadedAt: Date.now(), lastAccessedAt: Date.now(), updatedAt: Date.now() });
         });
         published = true;
         if (saved?.archiveFile) await removeArchive(saved.archiveFile).catch(console.warn);
@@ -155,14 +169,14 @@ async function transfer(comic: ComicSource, item: Transfer) {
         }).catch(console.warn);
       }
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); clearInterval(heartbeat); }
   }, 'exclusive', signal);
   if (!item.background) await enforceBudget(comic.id).catch(console.warn);
 }
 export function downloadComic(comic: ComicSource, signal?: AbortSignal, background = false): Promise<void> {
   cancellationChannel();
   if (signal?.aborted) return Promise.reject(signal.reason);
-  const key = JSON.stringify([comic.id, comic.url]);
+  const key = JSON.stringify([comic.id, comic.url, comic.size ?? 0]);
   let entry = active.get(key);
   if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
@@ -217,15 +231,15 @@ export async function withArchive<T>(comic: ComicSource, fn: (blob: Blob, record
         let blob: Blob, record: DownloadRecord;
         try {
           const row = await db.downloads.get(comic.id);
-          if (refreshError && (row?.status !== 'completed' || row.url === comic.url)) throw refreshError;
-          if (!row || (!refreshError && row.url !== comic.url && !isOfflineReading()) || row.status !== 'completed') throw new ArchiveUnavailableError('Archive no longer available.');
+          if (refreshError && (row?.status !== 'completed' || matchesSource(row, comic))) throw refreshError;
+          if (!row || (!refreshError && !matchesSource(row, comic)) || row.status !== 'completed') throw new ArchiveUnavailableError('Archive no longer available.');
           blob = await readStored(row);
           record = row;
         } catch (error) { storageFailure = isUnavailable(error); throw error; }
-        // Callback failures (including OOM) are not evidence that stored bytes are bad.
-        const result = await fn(blob, record);
+        // Record open time immediately so leaving before background extraction finishes still updates LRU order.
         await db.downloads.update(comic.id, { lastAccessedAt: Date.now() }).catch(console.warn);
-        return result;
+        // Callback failures (including OOM) are not evidence that stored bytes are bad.
+        return await fn(blob, record);
       }, 'shared', signal);
     } catch (error) {
       if (!storageFailure || attempt > 0 || signal?.aborted) throw error;

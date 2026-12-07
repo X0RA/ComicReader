@@ -2,9 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
-import { uniqueId } from "@/lib/archiveStore";
 import { db } from "@/lib/dexieDB";
-import { DEFAULT_SOURCE_ID, SOURCES_CHANGED, SOURCES_KEY, fetchCatalog, filterActiveSources, getSources, normalizeSourceUrl, mergeCatalogs, saveSources, type CatalogSource } from "@/lib/sources";
+import { DEFAULT_SOURCE_ID, SOURCES_CHANGED, SOURCES_KEY, fetchCatalog, filterActiveSources, getSources, normalizeSourceUrl, mergeCatalogs, rememberLegacySourceId, resolveSourceIdForUrl, saveSources, type CatalogSource } from "@/lib/sources";
 
 const button = "min-h-11 rounded-lg border px-4 text-sm font-medium disabled:opacity-50 hover:bg-accent";
 const field = "mt-1.5 w-full rounded-lg border bg-background p-2.5 text-sm focus-visible:outline-2 focus-visible:outline-ring";
@@ -30,7 +29,7 @@ export function SourceSettings({ onBusyChange }: { onBusyChange?: (busy: boolean
     try {
       const href = normalizeSourceUrl(url);
       if (getSources().some(source => source.url === href)) throw new Error("That source is already in your library.");
-      const source = { id: uniqueId(), name: name.trim() || new URL(href).hostname, url: href };
+      const source = { id: resolveSourceIdForUrl(href), name: name.trim() || new URL(href).hostname, url: href };
       // Check it's reachable and readable before saving, so a typo doesn't silently add nothing.
       const items = await fetchCatalog(source);
       const next = await db.transaction("rw", "comics", async () => {
@@ -52,6 +51,7 @@ export function SourceSettings({ onBusyChange }: { onBusyChange?: (busy: boolean
   async function remove(id: string) {
     setBusy(true); onBusyChange?.(true); setError(null);
     try {
+      const removed = getSources().find(source => source.id === id);
       const remaining = await db.transaction("rw", "comics", async () => {
         const next = getSources().filter(source => source.id !== id);
         await db.comics.delete(`source:${id}`);
@@ -59,6 +59,7 @@ export function SourceSettings({ onBusyChange }: { onBusyChange?: (busy: boolean
         if (root) await db.comics.put({ id: "root", content: filterActiveSources(root.content, next) });
         return next;
       });
+      if (removed) rememberLegacySourceId(removed);
       saveSources(remaining);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

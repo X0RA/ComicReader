@@ -1,6 +1,7 @@
 import type { ContentItem } from "./types";
 
 export const SOURCES_KEY = "comic-reader-sources";
+export const LEGACY_SOURCE_IDS_KEY = "comic-reader-legacy-source-ids";
 export const SOURCES_CHANGED = "comic-reader-sources-changed";
 export const DEFAULT_SOURCE_ID = "default";
 
@@ -26,11 +27,65 @@ export function saveSources(sources: CatalogSource[]) {
   window.dispatchEvent(new Event(SOURCES_CHANGED));
 }
 
+export function clearLegacySourceIds() {
+  try { localStorage.removeItem(LEGACY_SOURCE_IDS_KEY); } catch { /* ignore */ }
+}
+
+function readLegacySourceIds(): Record<string, string> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(LEGACY_SOURCE_IDS_KEY) ?? "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const entries: Record<string, string> = {};
+      for (const [url, id] of Object.entries(raw)) if (typeof id === "string" && id.trim() && id !== DEFAULT_SOURCE_ID) entries[url] = id;
+      return entries;
+    }
+  } catch { /* ignore */ }
+  return {};
+}
+
+export function rememberLegacySourceId(source: CatalogSource) {
+  if (source.id === DEFAULT_SOURCE_ID) return;
+  try {
+    const href = normalizeSourceUrl(source.url);
+    if (source.id === sourceIdForUrl(href)) return;
+    const saved = readLegacySourceIds();
+    saved[href] = source.id;
+    localStorage.setItem(LEGACY_SOURCE_IDS_KEY, JSON.stringify(saved));
+  } catch { /* ignore */ }
+}
+
+export function resolveSourceIdForUrl(input: string): string {
+  const href = normalizeSourceUrl(input);
+  return readLegacySourceIds()[href] ?? sourceIdForUrl(href);
+}
+
+export function getLegacySourceMappings(): CatalogSource[] {
+  const result: CatalogSource[] = [];
+  for (const [url, id] of Object.entries(readLegacySourceIds())) {
+    try {
+      const normalized = normalizeSourceUrl(url);
+      result.push({ id, name: new URL(normalized).hostname, url: normalized });
+    } catch { /* ignore */ }
+  }
+  return result;
+}
+
 export function normalizeSourceUrl(input: string): string {
   let url: URL;
   try { url = new URL(input.trim()); } catch { throw new Error("Enter a full URL, like https://example.com/contents.json."); }
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Only http and https URLs are supported.");
   return url.href;
+}
+
+/** Deterministic 128-bit ID for a catalog URL so extra-source IDs match across devices and re-adds. */
+export function sourceIdForUrl(input: string): string {
+  const bytes = new TextEncoder().encode(normalizeSourceUrl(input));
+  const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
+  return seeds.map((seed, index) => {
+    let hash = seed >>> 0;
+    for (const byte of bytes) hash = Math.imul(hash ^ ((byte + index * 31) & 0xff), 0x01000193) >>> 0;
+    return hash.toString(16).padStart(8, "0");
+  }).join("");
 }
 
 /** Accepts a plain item array, a root folder with children, or a { content: [...] } wrapper. */

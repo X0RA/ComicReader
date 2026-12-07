@@ -118,3 +118,34 @@ test('export repairs legacy display values and merging preserves an unknown page
   });
   expect(result).toEqual({ theme: 'light', shortened: 6, total: 0, repaired: 'in_progress' });
 });
+
+test('extra-source bookmarks and progress remap to the destination device source ID by URL', async ({ page, browser }) => {
+  const exported = await page.evaluate(async () => {
+    const t = window.storageTest;
+    localStorage.setItem('comic-reader-sources', JSON.stringify([{ id: 'old-device-id', name: 'Local', url: 'http://localhost:3000/contents.json' }]));
+    await t.saveBookmark({ comicId: 'old-device-id:comic-1', comicName: 'Volume 1', page: 4, note: 'Great page' });
+    await t.db.markComicStatus('old-device-id:comic-1', 'in_progress', 12, 40);
+    await t.db.lastReadComic.put({ id: 'old-device-id:comic-1', timestamp: 500 });
+    await t.db.lastFolder.put({ id: 'source:old-device-id', timestamp: 500 });
+    return JSON.stringify(await t.exportBackup());
+  });
+  const context = await browser.newContext(); const other = await context.newPage();
+  try {
+    await other.goto('/'); await other.waitForFunction(() => !!window.storageTest);
+    const imported = await other.evaluate(async json => {
+      const t = window.storageTest;
+      localStorage.setItem('comic-reader-sources', JSON.stringify([{ id: 'new-device-id', name: 'Local', url: 'http://localhost:3000/contents.json' }]));
+      await t.importBackup(t.parseBackup(json));
+      return {
+        bookmark: await t.db.bookmarks.get(['new-device-id:comic-1', 4]),
+        progress: await t.db.readComics.get('new-device-id:comic-1'),
+        lastComic: await t.db.getLastReadComic(),
+        lastFolder: await t.db.getLastFolder(),
+      };
+    }, exported);
+    expect(imported.bookmark?.note).toBe('Great page');
+    expect(imported.progress?.lastPage).toBe(12);
+    expect(imported.lastComic).toBe('new-device-id:comic-1');
+    expect(imported.lastFolder).toBe('source:new-device-id');
+  } finally { await context.close(); }
+});

@@ -1,8 +1,36 @@
 /* Generated build constants are prepended by scripts/build-offline.mjs. */
+const pendingRuntime = new Map();
+function upscaleRuntimeAsset(pathname) {
+  if (UPSCALE_RUNTIME.includes(pathname)) return pathname;
+  if (pathname.startsWith('/upscale-runtime/')) {
+    const suffix = pathname.slice('/upscale-runtime/'.length);
+    return UPSCALE_RUNTIME.find(asset => asset.endsWith(`/upscale-runtime/${suffix}`));
+  }
+  return undefined;
+}
+async function cacheRuntimeAsset(cache, asset, requestOptions) {
+  const saved = await cache.match(asset);
+  if (saved) return saved;
+  let inflight = pendingRuntime.get(asset);
+  if (!inflight) {
+    inflight = (async () => {
+      const response = await fetch(requestOptions ? new Request(asset, requestOptions) : asset);
+      if (response.ok) await cache.put(asset, response.clone()).catch(() => {});
+      return response;
+    })().finally(() => { if (pendingRuntime.get(asset) === inflight) pendingRuntime.delete(asset); });
+    pendingRuntime.set(asset, inflight);
+  }
+  return (await inflight).clone();
+}
 async function prepareUpscaleRuntime() {
   const cache = await caches.open(UPSCALE_CACHE);
   const missing = (await Promise.all(UPSCALE_RUNTIME.map(async url => await cache.match(url) ? null : url))).filter(Boolean);
-  if (missing.length) await cache.addAll(missing.map(url => new Request(url, { cache: 'reload' })));
+  if (missing.length) {
+    await Promise.all(missing.map(async url => {
+      const response = await cacheRuntimeAsset(cache, url, { cache: 'reload' });
+      if (!response.ok || !(await cache.match(url))) throw new Error(`Failed to cache ${url}`);
+    }));
+  }
 }
 
 async function hasSavedUpscaler() {
@@ -19,7 +47,15 @@ self.addEventListener('install', event => {
     const cache = await caches.open(APP_CACHE);
     try {
       await cache.addAll(PRECACHE.map(url => new Request(url, { cache: 'reload' })));
-      if (await hasSavedUpscaler()) await prepareUpscaleRuntime();
+      try {
+        if (await hasSavedUpscaler()) {
+          let timer;
+          await Promise.race([
+            prepareUpscaleRuntime().catch(() => {}),
+            new Promise(resolve => { timer = setTimeout(resolve, 15000); }),
+          ]).finally(() => clearTimeout(timer));
+        }
+      } catch { /* Optional offline runtime warming must not block core app updates. */ }
       await self.skipWaiting();
     } catch (error) { await caches.delete(APP_CACHE); throw error; }
   })());
@@ -116,14 +152,21 @@ self.addEventListener('fetch', event => {
     })());
     return;
   }
-  if (UPSCALE_RUNTIME.includes(url.pathname)) {
+  const runtimeAsset = upscaleRuntimeAsset(url.pathname);
+  if (runtimeAsset) {
     event.respondWith((async () => {
       const cache = await caches.open(UPSCALE_CACHE);
-      const saved = await cache.match(url.pathname);
+      const saved = await cache.match(runtimeAsset);
       if (saved) return saved;
-      const response = await fetch(request);
-      if (response.ok) await cache.put(url.pathname, response.clone()).catch(() => {});
-      return response;
+      const aliased = runtimeAsset !== url.pathname;
+      try {
+        const response = await cacheRuntimeAsset(cache, runtimeAsset);
+        if (response.ok || !aliased) return response;
+      } catch (error) {
+        if (!aliased) throw error;
+      }
+      // If an older controlling SW's versioned directory was removed on deploy, serve the live URL without caching it under the old build key.
+      return fetch(request);
     })());
     return;
   }

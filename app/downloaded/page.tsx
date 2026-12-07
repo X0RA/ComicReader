@@ -8,7 +8,7 @@ import { maintainArchives } from '@/lib/archiveMaintenance';
 import { OfflineStatus } from '@/components/offline-support';
 import { ThemeSwitcher } from '@/components/theme-controls';
 import { SourceSettings } from '@/components/source-settings';
-import { saveSources } from '@/lib/sources';
+import { clearLegacySourceIds, saveSources } from '@/lib/sources';
 import Link from 'next/link';
 
 interface CachedComic { id: string; name: string; totalSize: number; downloadedAt?: number }
@@ -69,6 +69,7 @@ export default function DownloadedPage() {
         await maintenance.current?.catch(console.warn);
         await hardReset(false, () => {
           localStorage.removeItem('comic-reader-view-options');
+          clearLegacySourceIds();
           saveSources([]);
           setTheme('light');
           localStorage.removeItem('theme');
