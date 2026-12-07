@@ -32,16 +32,16 @@ export interface ReaderSettings extends UpscaleSettings {
   keepAwake: boolean;
 }
 
-export function defaultReaderSettings(phone: boolean): ReaderSettings {
+export function defaultReaderSettings(_phone: boolean): ReaderSettings {
   return {
-    layout: phone ? "webtoon" : "spread", maxWidth: 760, gap: false,
-    direction: "ltr", autoSpread: phone, spineGap: 2, coverAlone: true, wideAlone: true,
-    fit: phone ? "width" : "height", zoom: 100, noUpscale: true, crop: false, cropTightness: 50,
+    layout: "single", maxWidth: 760, gap: false,
+    direction: "ltr", autoSpread: true, spineGap: 0, coverAlone: true, wideAlone: true,
+    fit: "height", zoom: 100, noUpscale: true, crop: true, cropTightness: 100,
     cropExtraHorizontal: 0, cropExtraVertical: 0,
     upscaleModel: "off", upscaleMode: "A", upscaleScale: "2", upscaleDenoise: "conservative", upscaleJobs: 1, upscaleAhead: 8,
     tapZones: "sides", swapTapZones: false, wheel: "scroll", transition: "slide",
-    autoScroll: 0, autoAdvance: true, background: "black", brightness: 100,
-    warmth: 0, shadow: !phone, greyscale: false, keepAwake: true,
+    autoScroll: 0, autoAdvance: true, background: "grey", brightness: 100,
+    warmth: 0, shadow: false, greyscale: false, keepAwake: true,
   };
 }
 

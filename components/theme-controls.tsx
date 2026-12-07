@@ -18,7 +18,7 @@ export function ThemeSwitcher() {
   const currentIndex = themes.findIndex((item) => item.name === theme);
   const current = themes[Math.max(0, currentIndex)];
   const next = themes[(Math.max(0, currentIndex) + 1) % themes.length];
-  const Icon = mounted ? current.icon : Sun;
+  const Icon = mounted ? current.icon : Palette;
 
   return (
     <Button
@@ -37,7 +37,7 @@ export function ThemeSwitcher() {
 
 export function ThemeControls({ children }: { children: React.ReactNode }) {
   return (
-    <ThemeProvider attribute="class" themes={themes.map((item) => item.name)} defaultTheme="light" enableSystem={false} enableColorScheme={false} disableTransitionOnChange>
+    <ThemeProvider attribute="class" themes={themes.map((item) => item.name)} defaultTheme="gruvbox" enableSystem={false} enableColorScheme={false} disableTransitionOnChange>
       {children}
     </ThemeProvider>
   );

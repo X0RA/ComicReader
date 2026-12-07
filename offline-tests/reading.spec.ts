@@ -210,14 +210,14 @@ for (const offline of [false, true]) test(`native fullscreen spans chapter turns
   await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
 });
 
-test('comics from an added catalog source open via their percent-encoded namespaced route both online and offline', async ({ page, context }) => {
+test('comics from an added catalog source show rich metadata, source distinction, and open online and offline', async ({ page, context }) => {
   const zip = new JSZip();
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   zip.file('page1.png', png);
   zip.file('page2.png', png);
   const archive = await zip.generateAsync({ type: 'nodebuffer' });
 
-  await context.route('https://comic.xora.space/contents.json', route => route.fulfill({
+  await context.route('http://localhost:3000/contents.json', route => route.fulfill({
     status: 200,
     headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
     body: JSON.stringify([]),
@@ -231,15 +231,50 @@ test('comics from an added catalog source open via their percent-encoded namespa
       type: 'folder',
       children: [{
         id: 'series-folder',
-        name: 'Extra Series',
+        name: 'extra_series',
         type: 'folder',
         children: [{
           id: '98956968eddba4e70df7a3e74cef97ef',
           name: 'Extra Series v01.cbz',
+          displayName: 'Extra Series — Vol. 01',
           type: 'file',
           size: archive.length,
           extension: 'cbz',
           link: 'http://extra.example/files/extra-v01.cbz',
+          metadata: {
+            title: 'Extra Series',
+            displayName: 'Extra Series — Vol. 01',
+            source: 'anilist',
+            volume: '01',
+            tags: ['Mystery'],
+            series: {
+              source: 'anilist',
+              id: 999999,
+              malId: null,
+              url: 'https://anilist.co/manga/999999',
+              title: { romaji: 'Extra Series', english: 'Extra Series', native: 'エクストラ' },
+              synonyms: [],
+              description: 'A test manga synopsis from the server catalog.',
+              format: 'MANGA',
+              status: 'FINISHED',
+              country: 'JP',
+              adult: false,
+              startDate: '2020-01-01',
+              endDate: '2022-01-01',
+              volumes: 3,
+              chapters: 24,
+              genres: ['Seinen', 'Sci-Fi'],
+              tags: ['Mystery'],
+              score: 88,
+              meanScore: 88,
+              popularity: 1000,
+              cover: null,
+              coverColor: '#c9883b',
+              banner: null,
+              staff: [{ name: 'Test Author', native: null, role: 'Story & Art' }],
+              fetchedAt: '2026-01-01T00:00:00Z',
+            },
+          },
         }],
       }],
     }),
@@ -257,8 +292,15 @@ test('comics from an added catalog source open via their percent-encoded namespa
 
   await page.getByRole('link', { name: 'Library', exact: true }).click();
   await page.getByRole('button', { name: 'Local Server' }).click();
-  await page.getByRole('button', { name: 'Extra Series' }).click();
-  const link = page.getByRole('link', { name: /Extra Series/ });
+  const seriesCard = page.getByRole('button', { name: 'Extra Series' });
+  await expect(seriesCard).toBeVisible();
+  await expect(seriesCard).toContainText('88%');
+  await expect(seriesCard).toContainText('Test Author');
+  await expect(seriesCard).toContainText('Local Server');
+  await seriesCard.click();
+
+  await expect(page.getByText('A test manga synopsis from the server catalog.')).toBeVisible();
+  const link = page.getByRole('link', { name: /Extra Series — Vol\. 01/ });
   const href = await link.getAttribute('href');
   expect(href).toMatch(/^\/read\/[0-9a-f]+%3A98956968eddba4e70df7a3e74cef97ef$/);
   await link.click();

@@ -4,6 +4,7 @@ import { maintainArchives } from "@/lib/archiveMaintenance";
 import { localCatalog } from "@/lib/local-catalog";
 import { isOfflineReading } from "@/lib/offline";
 import { db } from "@/lib/dexieDB";
+import { getSources, SOURCES_CHANGED, SOURCES_KEY, type CatalogSource } from "@/lib/sources";
 import { FileManager } from "@/components/file-manager";
 import { LibraryHeader } from "@/components/library-header";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,7 @@ const LOAD_TIMEOUT_MS = 20000;
 
 export default function Home() {
   const [comicsData, setComicsData] = useState<ContentItem[] | null>(null);
+  const [configuredSources, setConfiguredSources] = useState<CatalogSource[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [lastFolderId, setLastFolderId] = useState<string>("0"); // Default to "0" if no last folder
@@ -24,6 +26,8 @@ export default function Home() {
 
   const loadLibrary = useCallback(() => {
     const attempt = ++currentAttempt.current;
+    const nextSources = getSources();
+    setConfiguredSources(prev => JSON.stringify(prev) === JSON.stringify(nextSources) ? prev : nextSources);
     setIsLoading(true);
     setLoadError(null);
 
@@ -82,8 +86,16 @@ export default function Home() {
 
   useEffect(() => {
     loadLibrary();
+    const onSourcesChanged = () => loadLibrary();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === SOURCES_KEY) loadLibrary();
+    };
+    window.addEventListener(SOURCES_CHANGED, onSourcesChanged);
+    window.addEventListener("storage", onStorage);
     const maintenance = setTimeout(() => { void maintainArchives().catch(console.warn); }, 1000);
     return () => {
+      window.removeEventListener(SOURCES_CHANGED, onSourcesChanged);
+      window.removeEventListener("storage", onStorage);
       clearTimeout(maintenance);
       currentAttempt.current++;
       clearTimeout(loadTimeout.current);
@@ -91,11 +103,11 @@ export default function Home() {
   }, [loadLibrary]);
 
   if (comicsData) {
-    return <FileManager data={comicsData} lastFolderId={lastFolderId} />;
+    return <FileManager data={comicsData} sources={configuredSources} lastFolderId={lastFolderId} />;
   }
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-[880px] flex-col gap-7 px-4 pt-3 pb-6 sm:gap-10 sm:px-6 sm:pt-7 sm:pb-16">
+    <div className="mx-auto flex min-h-dvh w-full max-w-[1040px] flex-col gap-7 px-4 pt-3 pb-6 sm:gap-10 sm:px-6 sm:pt-7 sm:pb-16">
       <LibraryHeader />
       {isLoading || !loadError ? (
         <div role="status" className="flex flex-1 items-center justify-center text-muted-foreground">

@@ -7,6 +7,7 @@ import JSZip from "jszip";
 import { withArchive, getComicDownloadStatus, preloadComic } from "@/lib/downloads";
 import { maintainArchives } from "@/lib/archiveMaintenance";
 import { db } from "@/lib/dexieDB";
+import { readLibraryNavState } from "@/lib/library-catalog";
 import { findReaderChapter, type ReaderChapter } from "@/lib/reader-catalog";
 import { archiveImageNames, FULL_PAGE, type ReaderPage } from "@/lib/reader-pages";
 import { prepareReaderPage } from "@/lib/reader-image";
@@ -44,13 +45,14 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
         const cached = await localCatalog();
         let catalog = cached ?? (isOfflineReading() ? [] : await db.updateFromRemoteDB());
         if (cancelled) return;
-        let chapter = findReaderChapter(catalog, id);
+        const navMode = readLibraryNavState()?.viewMode === "folders" ? "folder" : "series";
+        let chapter = findReaderChapter(catalog, id, "0", { mode: navMode });
         if (!chapter && cached && !isOfflineReading()) {
           try {
             await db.updateFromRemoteDB();
             if (cancelled) return;
             catalog = await localCatalog() ?? [];
-            chapter = findReaderChapter(catalog, id);
+            chapter = findReaderChapter(catalog, id, "0", { mode: navMode });
           } catch { /* Fall through to the missing-comic message if refresh fails. */ }
         }
         if (!chapter) throw new Error("This comic is not in the library. Return to the library to refresh the catalog.");

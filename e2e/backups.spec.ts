@@ -116,7 +116,7 @@ test('export repairs legacy display values and merging preserves an unknown page
     return { theme: backup.settings.theme, shortened: backup.progress.find((row: { id: string }) => row.id === 'shortened').lastPage,
       total: (await t.db.readComics.get('unknown')).totalPages, repaired: (await t.db.readComics.get('shortened')).status };
   });
-  expect(result).toEqual({ theme: 'light', shortened: 6, total: 0, repaired: 'in_progress' });
+  expect(result).toEqual({ theme: 'gruvbox', shortened: 6, total: 0, repaired: 'in_progress' });
 });
 
 test('extra-source bookmarks and progress remap to the destination device source ID by URL', async ({ page, browser }) => {

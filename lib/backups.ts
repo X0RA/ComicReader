@@ -92,7 +92,7 @@ function savedProgress(row: ReadComic): ReadComic {
 export async function exportBackup(phone = false): Promise<ReaderBackup> {
   const reader = parseReaderSettings(localStorage.getItem(READER_SETTINGS_KEY), phone);
   const savedTheme = localStorage.getItem("theme");
-  const theme = savedTheme === "gruvbox" || savedTheme === "dark" ? savedTheme : "light";
+  const theme = savedTheme === "light" || savedTheme === "dark" ? savedTheme : "gruvbox";
   const snapshot = await db.transaction("r", [db.bookmarks, db.readComics, db.lastReadComic, db.lastFolder], async () => ({
     bookmarks: (await db.bookmarks.toArray()).map(row => ({
       ...row, comicName: (row.comicName?.trim() || row.comicId).slice(0, 4096), note: (row.note ?? "").slice(0, 2000),

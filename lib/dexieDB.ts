@@ -216,7 +216,7 @@ class ComicsDatabase extends Dexie {
           const saved = await this.comics.get(`source:${source.id}`);
           if (saved) catalogs.push({ source, items: saved.content });
         }
-        if (!catalogs.length && results.every(result => result.status === "rejected")) throw (results[0] as PromiseRejectedResult).reason;
+        if (results.length > 0 && !catalogs.length && results.every(result => result.status === "rejected")) throw (results[0] as PromiseRejectedResult).reason;
         const data = filterActiveSources(mergeCatalogs(catalogs));
 
         // Get comic status
@@ -242,9 +242,15 @@ class ComicsDatabase extends Dexie {
     } catch (error) {
       console.error("Failed to update from remote DB:", error);
 
-      // Try to return local data if available
+      // Try to return local data if available, and prune any removed sources from root.
+      const existing = await this.comics.get("root");
       const localData = await this.getComicsData();
-      if (localData) return localData;
+      if (localData) {
+        if (existing && localData.length !== existing.content.length) {
+          await this.storeComicsData(localData).catch(() => {});
+        }
+        return localData;
+      }
 
       throw error; // Re-throw if no local data
     }

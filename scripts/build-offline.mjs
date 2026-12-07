@@ -1,14 +1,23 @@
 import { build } from 'esbuild';
+import nextEnv from '@next/env';
 import { readHomeHtml } from './offline-html.mjs';
 import { readFile, writeFile, mkdir, readdir, rm, cp } from 'node:fs/promises';
 import { resolve } from 'node:path';
+
+const { loadEnvConfig } = nextEnv;
+const { combinedEnv } = loadEnvConfig(process.cwd(), false);
+
 const buildId = (await readFile('.next/BUILD_ID', 'utf8')).trim();
 if (!/^[a-zA-Z0-9_-]+$/.test(buildId)) throw new Error("Invalid build ID");
+const defaultSourcesEnv = combinedEnv.NEXT_PUBLIC_DEFAULT_SOURCES ?? '';
 const directory = `public/offline/${buildId}`;
 await rm('public/offline', { recursive: true, force: true });
 await mkdir(directory, { recursive: true });
 await build({ entryPoints: ['offline/entry.tsx'], outfile: `${directory}/app.js`, bundle: true, minify: true, format: 'esm', platform: 'browser',
-  define: { 'process.env.NODE_ENV': '"production"' },
+  define: {
+    'process.env.NODE_ENV': '"production"',
+    'process.env.NEXT_PUBLIC_DEFAULT_SOURCES': JSON.stringify(defaultSourcesEnv),
+  },
   alias: { 'next/link': resolve('offline/link.tsx'), 'next/navigation': resolve('offline/navigation.ts') },
 });
 async function files(dir) {
