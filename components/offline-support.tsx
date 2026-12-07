@@ -83,8 +83,15 @@ export function OfflineStatus() {
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
+  if (!offline) {
+    return (
+      <span role="status" className="sr-only" data-offline-status={status}>
+        {status === "ready" ? "Offline reading ready." : status === "preparing" ? "Preparing offline reading." : ""}
+      </span>
+    );
+  }
   return <p role="status" className="text-xs leading-relaxed text-muted-foreground" data-offline-status={status}>
-    {offline ? "Offline — downloaded comics are available on this device." : status === "ready" ? "Offline reading ready. Download comics before disconnecting." : status === "preparing" ? "Preparing the app for offline reading…" : status === "development" ? "Offline setup is available in the production build." : "Offline setup did not finish. Reopen the app online to try again."}
-    {offline && document.documentElement.dataset.offlineApp && online && <button type="button" className="ml-2 underline" onClick={() => location.reload()}>Retry online</button>}
+    Offline — downloaded comics are available on this device.
+    {document.documentElement.dataset.offlineApp && online && <button type="button" className="ml-2 underline" onClick={() => location.reload()}>Retry online</button>}
   </p>;
 }

@@ -38,7 +38,10 @@ function subscribe(listener: () => void) {
   };
 }
 function App() {
-  const locationKey = useSyncExternalStore(subscribe, () => location.pathname + location.search);
+  const locationKey = useSyncExternalStore(subscribe, () => {
+    const path = location.pathname.replace(/\/$/, "") || "/";
+    return path === "/" ? "/" : path + location.search;
+  });
   const page = useMemo(route, [locationKey]);
   const content = <Suspense key={locationKey} fallback={<p role="status">Opening your library…</p>}>{page}</Suspense>;
   return location.pathname.startsWith("/read/") ? <ReaderFullscreenProvider>{content}</ReaderFullscreenProvider> : content;

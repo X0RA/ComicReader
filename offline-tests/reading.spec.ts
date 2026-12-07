@@ -292,14 +292,31 @@ test('comics from an added catalog source show rich metadata, source distinction
 
   await page.getByRole('link', { name: 'Library', exact: true }).click();
   await page.getByRole('button', { name: 'Local Server' }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get('source')).toBeTruthy();
+
+  // Clicking the already-selected view mode must not clear the filter or add history entries.
+  const urlBefore = page.url();
+  const historyBefore = await page.evaluate(() => history.length);
+  await page.getByRole('button', { name: 'Series view' }).click();
+  expect(page.url()).toBe(urlBefore);
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore);
+
   const seriesCard = page.getByRole('button', { name: 'Extra Series' });
   await expect(seriesCard).toBeVisible();
   await expect(seriesCard).toContainText('88%');
   await expect(seriesCard).toContainText('Test Author');
   await expect(seriesCard).toContainText('Local Server');
   await seriesCard.click();
-
   await expect(page.getByText('A test manga synopsis from the server catalog.')).toBeVisible();
+  await expect.poll(() => new URL(page.url()).searchParams.get('series')).toBeTruthy();
+
+  // Browser Back and Forward navigate cleanly between Series Detail, Source view, and Library root.
+  await page.goBack();
+  await expect(seriesCard).toBeVisible();
+  await expect.poll(() => new URL(page.url()).searchParams.get('series')).toBeNull();
+  await page.goForward();
+  await expect(page.getByText('A test manga synopsis from the server catalog.')).toBeVisible();
+
   const link = page.getByRole('link', { name: /Extra Series — Vol\. 01/ });
   const href = await link.getAttribute('href');
   expect(href).toMatch(/^\/read\/[0-9a-f]+%3A98956968eddba4e70df7a3e74cef97ef$/);
@@ -308,13 +325,34 @@ test('comics from an added catalog source show rich metadata, source distinction
   await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
   await expect.poll(() => page.locator('img').first().evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
 
+  // Browser Back from the reader returns directly to the Series Detail route.
+  await page.goBack();
+  await expect(page.getByText('A test manga synopsis from the server catalog.')).toBeVisible();
+  await page.goForward();
+  await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
+
   // Direct load of the encoded URL in the online Next.js app must also resolve the chapter.
   await page.reload();
   await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
 
-  // Offline shell must decode the same encoded URL once without double-decoding.
+  // Offline shell must decode the same encoded URL once without double-decoding,
+  // and preserve Back/Forward across Folders view as well.
   await disconnect(context);
   await page.goto(href!);
   await expect(page.locator('html')).toHaveAttribute('data-offline-app', 'true');
   await expect(page.getByText('Page 1 of 2', { exact: true })).toHaveCount(1);
+
+  await page.goto('/?view=folders');
+  await expect(page.locator('html')).toHaveAttribute('data-offline-app', 'true');
+  await page.getByRole('button', { name: 'Local Server' }).first().click();
+  await expect(page.getByRole('button', { name: 'extra_series' })).toBeVisible();
+  await page.getByRole('button', { name: 'extra_series' }).click();
+  await expect(page.getByRole('link', { name: /Extra Series v01\.cbz/ })).toBeVisible();
+  const folderUrl = page.url();
+  await page.getByRole('button', { name: 'Folders view' }).click();
+  expect(page.url()).toBe(folderUrl);
+  await page.goBack();
+  await expect(page.getByRole('button', { name: 'extra_series' })).toBeVisible();
+  await page.goForward();
+  await expect(page.getByRole('link', { name: /Extra Series v01\.cbz/ })).toBeVisible();
 });

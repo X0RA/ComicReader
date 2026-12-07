@@ -97,19 +97,24 @@ self.addEventListener('message', event => {
 });
 const appRoute = path => path === '/' || /^\/(?:bookmarks|downloaded|backup|import)(?:\/|$)/.test(path) || path.startsWith('/read/');
 const failedRoutes = new Map();
+function normalizeRouteKey(url) {
+  const copy = new URL(url.href);
+  copy.searchParams.delete('_rsc');
+  const query = copy.searchParams.toString();
+  return query ? `${copy.pathname}?${query}` : copy.pathname;
+}
 function recordFailure(clientId, url) {
   if (!clientId) return;
   const now = Date.now();
   for (const [id, failure] of failedRoutes) if (failure.expires <= now) failedRoutes.delete(id);
-  url.searchParams.delete('_rsc');
-  failedRoutes.set(clientId, { route: url.pathname + url.search, expires: now + 5000 });
+  failedRoutes.set(clientId, { route: normalizeRouteKey(url), expires: now + 5000 });
 }
 function isFallbackNavigation(event, url) {
   const clientId = event.replacesClientId || event.clientId;
   const failure = failedRoutes.get(clientId);
   if (!failure) return false;
   failedRoutes.delete(clientId);
-  return event.request.cache !== 'reload' && failure.expires > Date.now() && failure.route === url.pathname + url.search;
+  return event.request.cache !== 'reload' && failure.expires > Date.now() && failure.route === normalizeRouteKey(url);
 }
 self.addEventListener('fetch', event => {
   const request = event.request, url = new URL(request.url);

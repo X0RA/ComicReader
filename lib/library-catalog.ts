@@ -14,12 +14,55 @@ export const ALL_SOURCES_ID = "__all__";
 export const LOCAL_SOURCE_ID = "__local__";
 export const LOCAL_FOLDER_ID = "__local_folder__";
 export const LIBRARY_NAV_STORAGE_KEY = "comic-reader-library-nav";
+export const LIBRARY_ROUTE_CHANGED = "comic-reader-library-route-changed";
 
 export interface LibraryNavState {
   viewMode: "series" | "folders";
   sourceId: string;
   seriesKey: string | null;
   folderId: string;
+}
+
+export type LibraryRoute = LibraryNavState;
+
+export function parseLibraryRoute(search: string): { route: LibraryRoute; explicit: boolean } {
+  const params = new URLSearchParams(search);
+  const explicit =
+    params.has("view") || params.has("source") || params.has("series") || params.has("folder");
+  const viewMode = params.get("view") === "folders" ? "folders" : "series";
+  const sourceId = params.get("source")?.trim() || ALL_SOURCES_ID;
+  const seriesKey = viewMode === "series" ? params.get("series")?.trim() || null : null;
+  const folderId = params.get("folder")?.trim() || "0";
+  return {
+    route: { viewMode, sourceId, seriesKey, folderId },
+    explicit,
+  };
+}
+
+export function formatLibraryUrl(route: Partial<LibraryRoute>): string {
+  const params = new URLSearchParams();
+  const viewMode = route.viewMode === "folders" ? "folders" : "series";
+  if (viewMode === "folders") {
+    params.set("view", "folders");
+    if (route.folderId && route.folderId !== "0") params.set("folder", route.folderId);
+  } else {
+    if (route.sourceId && route.sourceId !== ALL_SOURCES_ID) params.set("source", route.sourceId);
+    if (route.seriesKey) params.set("series", route.seriesKey);
+  }
+  const query = params.toString();
+  return query ? `/?${query}` : "/";
+}
+
+export function navigateLibraryUrl(route: Partial<LibraryRoute>, replace = false): void {
+  if (typeof window === "undefined") return;
+  const nextUrl = formatLibraryUrl(route);
+  const currentUrl = window.location.pathname + window.location.search;
+  if (nextUrl === currentUrl) return;
+  // Pass null (not window.history.state) so Next.js's patched history methods don't see __NA
+  // and skip updating the router's canonical URL.
+  if (replace) window.history.replaceState(null, "", nextUrl);
+  else window.history.pushState(null, "", nextUrl);
+  window.dispatchEvent(new Event(LIBRARY_ROUTE_CHANGED));
 }
 
 export interface LibrarySourceInfo {

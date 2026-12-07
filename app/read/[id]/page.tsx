@@ -9,7 +9,7 @@ import { db, type ComicBookmark } from "@/lib/dexieDB";
 import { useBookmarks } from "@/lib/use-bookmarks";
 import BookmarkEditor from "@/components/bookmark-editor";
 import BookmarkSidebar from "./_bookmarkSidebar";
-import { entryDisplayTitle, readLibraryNavState, saveLibraryNavState } from "@/lib/library-catalog";
+import { entryDisplayTitle, formatLibraryUrl, readLibraryNavState, saveLibraryNavState } from "@/lib/library-catalog";
 import { pairReaderPages, type ReaderPage } from "@/lib/reader-pages";
 import { effectiveReaderLayout, tapNavigation } from "@/lib/reader-settings";
 import { decodeComicRouteId, type ReaderChapter } from "@/lib/reader-catalog";
@@ -205,18 +205,12 @@ function Reader({ id, chapter, pages, initialPage, prepared, preparing, prioriti
   const back = async () => {
     await db.setLastFolder(chapter.folderId).catch(console.warn);
     const nav = readLibraryNavState();
-    if (nav) {
-      if (nav.viewMode === "folders") {
-        saveLibraryNavState({ ...nav, folderId: chapter.folderId, seriesKey: null });
-      } else {
-        saveLibraryNavState({
-          ...nav,
-          folderId: chapter.folderId,
-          seriesKey: chapter.seriesKey ?? null,
-        });
-      }
-    }
-    navigate("/");
+    const nextNav =
+      nav?.viewMode === "folders"
+        ? { viewMode: "folders" as const, sourceId: nav.sourceId, folderId: chapter.folderId, seriesKey: null }
+        : { viewMode: "series" as const, sourceId: nav?.sourceId ?? "__all__", folderId: chapter.folderId, seriesKey: chapter.seriesKey ?? null };
+    saveLibraryNavState(nextNav);
+    navigate(formatLibraryUrl(nextNav));
   };
   const canPrevious = groupIndex > 0;
   const canNext = groupIndex < groups.length - 1 || (settings.autoAdvance && !!chapter.next);
@@ -273,8 +267,13 @@ export default function ReadFilePage({ params, searchParams }: { params: Promise
   const { dismissError } = fullscreen;
   useEffect(dismissError, [id, dismissError]);
   const comic = useComic(id, retry, requestedPage);
+  const [backHref, setBackHref] = useState("/");
+  useEffect(() => {
+    const nav = readLibraryNavState();
+    setBackHref(nav ? formatLibraryUrl(nav) : "/");
+  }, [id]);
   if (comic.loading || comic.error || !comic.chapter) return <main className="flex min-h-dvh flex-col bg-background font-sans text-foreground">
-    <header className="flex h-[60px] items-center gap-3 border-b px-4"><Link href="/" aria-label="Back to library" className="flex h-11 w-11 items-center justify-center rounded-xl text-muted-foreground hover:bg-secondary"><ChevronLeft size={19} /></Link><h1 className="min-w-0 flex-1 truncate text-sm font-medium">{comic.chapter ? comicTitle(comic.chapter.comic) : "Reader"}</h1><ThemeSwitcher /></header>
+    <header className="flex h-[60px] items-center gap-3 border-b px-4"><Link href={backHref} aria-label="Back to library" className="flex h-11 w-11 items-center justify-center rounded-xl text-muted-foreground hover:bg-secondary"><ChevronLeft size={19} /></Link><h1 className="min-w-0 flex-1 truncate text-sm font-medium">{comic.chapter ? comicTitle(comic.chapter.comic) : "Reader"}</h1><ThemeSwitcher /></header>
     <div className="flex flex-1 flex-col items-center justify-center gap-5 px-6 text-center">
       {comic.error ? <><h2 className="text-lg font-medium">Couldn’t open this comic</h2><p role="alert" className="max-w-md text-sm text-muted-foreground">{comic.error}</p><button type="button" onClick={() => setRetry(value => value + 1)} className="min-h-11 rounded-xl bg-primary px-5 text-sm font-medium text-primary-foreground">Try again</button></> : <ReaderLoading phase={comic.phase} progress={comic.progress} />}
     </div>

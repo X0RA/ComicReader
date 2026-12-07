@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useEffect, useMemo, useRef, useState } from "react"
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import Link from "next/link"
 import {
   ArrowDown,
@@ -15,7 +15,6 @@ import {
   LayoutGrid,
   Search,
   Server,
-  Settings2,
   Star,
   X,
 } from "lucide-react"
@@ -43,16 +42,35 @@ import {
   formatSeriesStatus,
   isPutioFolderId,
   isSourceFolder,
+  LIBRARY_ROUTE_CHANGED,
   LOCAL_FOLDER_ID,
   LOCAL_SOURCE_ID,
+  navigateLibraryUrl,
+  parseLibraryRoute,
   readLibraryNavState,
   saveLibraryNavState,
   sortLibrarySeries,
   sourceHostFromUrl,
+  type LibraryRoute,
   type LibrarySeries,
   type SeriesSortKey,
   type SortDirection,
 } from "@/lib/library-catalog"
+
+function subscribeLibraryRoute(listener: () => void) {
+  window.addEventListener("popstate", listener)
+  window.addEventListener(LIBRARY_ROUTE_CHANGED, listener)
+  window.addEventListener("offline-navigation", listener)
+  return () => {
+    window.removeEventListener("popstate", listener)
+    window.removeEventListener(LIBRARY_ROUTE_CHANGED, listener)
+    window.removeEventListener("offline-navigation", listener)
+  }
+}
+
+function getLibrarySearch() {
+  return typeof window === "undefined" ? "" : window.location.search
+}
 
 interface FileManagerProps {
   data: ContentItem | ContentItem[] | null
@@ -129,6 +147,13 @@ const pluralize = (count: number, noun: string) => `${count} ${noun}${count === 
 const compareNames = (a: ContentItem, b: ContentItem) =>
   a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
 
+const folderItemMatchesQuery = (item: ContentItem, normalizedQuery: string): boolean => {
+  if (!normalizedQuery) return true
+  if (item.name.toLowerCase().includes(normalizedQuery)) return true
+  if (isFolder(item)) return item.children.some((child) => folderItemMatchesQuery(child, normalizedQuery))
+  return false
+}
+
 const sortFolderItems = (items: ContentItem[], sortKey: FolderSortKey, sortDirection: SortDirection) => {
   const direction = sortDirection === "asc" ? 1 : -1
   const folderSizes = new Map(
@@ -172,51 +197,27 @@ function SortControl<K extends string>({
   const activeLabel = options.find((option) => option.key === sortKey)?.label ?? options[0]?.label
 
   return (
-    <>
-      <div role="group" aria-label="Sort" className="hidden rounded-[10px] border bg-card p-[3px] sm:flex">
-        {options.map(({ key, label }) => {
-          const isActive = key === sortKey
-          return (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={isActive}
-              aria-label={isActive ? `Sort by ${label}, ${directionLabel}` : `Sort by ${label}`}
-              onClick={() => onSort(key)}
-              className={cn(
-                "flex min-h-9 items-center justify-center gap-1.5 rounded-[7px] px-3 text-[13px] outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                isActive ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              {label}
-              {isActive && <SortArrow direction={sortDirection} />}
-            </button>
-          )
-        })}
-      </div>
-
-      <div className="sm:hidden">
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            aria-label={`Sort by ${activeLabel}, ${directionLabel}. Change sort`}
-            className="flex min-h-10 items-center gap-1.5 rounded-[9px] border bg-card px-3 text-[13px] text-card-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-          >
-            {activeLabel}
-            <SortArrow direction={sortDirection} />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuRadioGroup value={sortKey} onValueChange={(value) => onSort(value as K)}>
-              {options.map(({ key, label }) => (
-                <DropdownMenuRadioItem key={key} value={key} className="min-h-11 gap-3">
-                  {label}
-                  {key === sortKey && <SortArrow direction={sortDirection} />}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-    </>
+    <div className="flex items-center">
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          aria-label={`Sort by ${activeLabel}, ${directionLabel}. Change sort`}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border bg-card/60 px-2.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          <span>{activeLabel}</span>
+          <SortArrow direction={sortDirection} />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuRadioGroup value={sortKey} onValueChange={(value) => onSort(value as K)}>
+            {options.map(({ key, label }) => (
+              <DropdownMenuRadioItem key={key} value={key} className="min-h-10 gap-3">
+                {label}
+                {key === sortKey && <SortArrow direction={sortDirection} />}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   )
 }
 
@@ -475,25 +476,22 @@ function SeriesCard({
 }
 
 export function FileManager({ data, sources = [], className, lastFolderId = "0" }: FileManagerProps) {
-  const initialNav = useRef(readLibraryNavState())
+  const hadSessionNav = useRef(readLibraryNavState() !== null)
   const hasUserNavigated = useRef(false)
-  const restoredFolderId = useRef<string | null>(initialNav.current ? lastFolderId : null)
+  const restoredFolderId = useRef<string | null>(null)
 
-  const [viewMode, setViewMode] = useState<ViewMode>(() => initialNav.current?.viewMode ?? "series")
-  const [selectedSourceId, setSelectedSourceId] = useState<string>(() => initialNav.current?.sourceId ?? ALL_SOURCES_ID)
-  const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(() => initialNav.current?.seriesKey ?? null)
+  const search = useSyncExternalStore(subscribeLibraryRoute, getLibrarySearch, () => "")
+  const { route, explicit: hasExplicitRoute } = useMemo(() => parseLibraryRoute(search), [search])
+  const { viewMode, sourceId: selectedSourceId, seriesKey: selectedSeriesKey, folderId: currentFolderId } = route
+
   const [query, setQuery] = useState("")
   const [seriesSortKey, setSeriesSortKey] = useState<SeriesSortKey>("name")
   const [seriesSortDirection, setSeriesSortDirection] = useState<SortDirection>("asc")
-
-  const [currentFolderId, setCurrentFolderId] = useState<string>(() => initialNav.current?.folderId ?? lastFolderId)
   const [folderSortKey, setFolderSortKey] = useState<FolderSortKey>("name")
   const [folderSortDirection, setFolderSortDirection] = useState<SortDirection>("asc")
   const [lastReadId, setLastReadId] = useState<string | null>(null)
 
   const catalog = useMemo(() => buildLibraryCatalog(data, sources), [data, sources])
-  const catalogRef = useRef(catalog)
-  catalogRef.current = catalog
 
   const localBucketName = useMemo(
     () => catalog.sources.find((source) => source.id === LOCAL_SOURCE_ID)?.name,
@@ -501,36 +499,55 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
   )
   const root = useMemo(() => (data ? toFolderRoot(data, localBucketName) : null), [data, localBucketName])
 
-  // Restore remembered folder once per lastFolderId when no session navigation state exists and the user
-  // has not already navigated. Background catalog refreshes never reset the user's open series or folder.
+  // Browser Back/Forward counts as user navigation so cold-start restoration never overrides it.
   useEffect(() => {
-    if (hasUserNavigated.current) return
-    if (restoredFolderId.current === lastFolderId) return
-    restoredFolderId.current = lastFolderId
+    const onPopState = () => {
+      hasUserNavigated.current = true
+    }
+    window.addEventListener("popstate", onPopState)
+    return () => window.removeEventListener("popstate", onPopState)
+  }, [])
 
-    setCurrentFolderId(lastFolderId)
+  // Keep session nav state synced with the URL route so the reader knows Series vs Folders mode.
+  useEffect(() => {
+    saveLibraryNavState(route)
+  }, [route])
+
+  // On a cold session landing on bare "/", restore the remembered folder once via replaceState.
+  // If the cached catalog hasn't resolved the folder yet, retry when the fresh catalog arrives,
+  // while never overriding explicit URL routes or user navigation.
+  useEffect(() => {
+    if (hasExplicitRoute || hadSessionNav.current || hasUserNavigated.current) return
+    if (restoredFolderId.current === lastFolderId) return
+
     if (!lastFolderId || lastFolderId === "0") {
-      setSelectedSeriesKey(null)
+      restoredFolderId.current = lastFolderId
       return
     }
     if (lastFolderId === LOCAL_FOLDER_ID) {
-      setSelectedSourceId(LOCAL_SOURCE_ID)
-      setSelectedSeriesKey(null)
+      restoredFolderId.current = lastFolderId
+      navigateLibraryUrl({ viewMode: "series", sourceId: LOCAL_SOURCE_ID, seriesKey: null, folderId: LOCAL_FOLDER_ID }, true)
       return
     }
     if (lastFolderId.startsWith("source:")) {
       const sourceId = lastFolderId.slice("source:".length)
-      if (catalogRef.current.sources.some((source) => source.id === sourceId)) {
-        setSelectedSourceId(sourceId)
+      if (catalog.sources.some((source) => source.id === sourceId)) {
+        restoredFolderId.current = lastFolderId
+        navigateLibraryUrl({ viewMode: "series", sourceId, seriesKey: null, folderId: lastFolderId }, true)
       }
-      setSelectedSeriesKey(null)
       return
     }
-    const matchedSeries = catalogRef.current.findSeriesForFolder(lastFolderId)
+    const matchedSeries = catalog.findSeriesForFolder(lastFolderId)
     if (matchedSeries) {
-      setSelectedSeriesKey(matchedSeries.key)
+      restoredFolderId.current = lastFolderId
+      navigateLibraryUrl({
+        viewMode: "series",
+        sourceId: ALL_SOURCES_ID,
+        seriesKey: matchedSeries.key,
+        folderId: lastFolderId,
+      }, true)
     }
-  }, [lastFolderId])
+  }, [lastFolderId, hasExplicitRoute, catalog])
 
   useEffect(() => {
     if (!data) return
@@ -543,18 +560,10 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
       })
   }, [data])
 
-  const persistNav = (next: {
-    viewMode?: ViewMode
-    sourceId?: string
-    seriesKey?: string | null
-    folderId?: string
-  }) => {
-    saveLibraryNavState({
-      viewMode: next.viewMode ?? viewMode,
-      sourceId: next.sourceId ?? selectedSourceId,
-      seriesKey: next.seriesKey !== undefined ? next.seriesKey : selectedSeriesKey,
-      folderId: next.folderId ?? currentFolderId,
-    })
+  const go = (next: LibraryRoute, replace = false) => {
+    hasUserNavigated.current = true
+    saveLibraryNavState(next)
+    navigateLibraryUrl(next, replace)
   }
 
   // Keep selectedSourceId valid if a source is removed
@@ -600,10 +609,14 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
     return sourceNode.sourceUrl ?? configured?.url
   }, [folderPath, sources])
 
-  const sortedFolderItems = useMemo(
-    () => (currentFolder ? sortFolderItems(currentFolder.children, folderSortKey, folderSortDirection) : []),
-    [currentFolder, folderSortKey, folderSortDirection]
-  )
+  const sortedFolderItems = useMemo(() => {
+    if (!currentFolder) return []
+    const normalizedQuery = query.trim().toLowerCase()
+    const filtered = normalizedQuery
+      ? currentFolder.children.filter((item) => folderItemMatchesQuery(item, normalizedQuery))
+      : currentFolder.children
+    return sortFolderItems(filtered, folderSortKey, folderSortDirection)
+  }, [currentFolder, query, folderSortKey, folderSortDirection])
 
   const folderTotals = useMemo(() => (currentFolder ? getFolderTotals(currentFolder) : null), [currentFolder])
 
@@ -625,60 +638,52 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
   if (!root || !currentFolder || !folderTotals) return null
 
   const navigateToFolder = (folderId: string) => {
-    hasUserNavigated.current = true
-    setCurrentFolderId(folderId)
     const derivedSource = folderId.startsWith("source:")
       ? folderId.slice("source:".length)
       : folderId === LOCAL_FOLDER_ID
         ? LOCAL_SOURCE_ID
         : folderId === "0"
           ? ALL_SOURCES_ID
-          : selectedSourceId
-    setSelectedSourceId(derivedSource)
-    persistNav({ folderId, sourceId: derivedSource, seriesKey: null })
+          : activeFolderSourceId
+    go({ viewMode: "folders", folderId, sourceId: derivedSource, seriesKey: null })
     window.scrollTo({ top: 0 })
     void db.setLastFolder(folderId).catch(console.warn)
   }
 
   const openSeries = (series: LibrarySeries) => {
-    hasUserNavigated.current = true
-    setSelectedSeriesKey(series.key)
-    persistNav({ viewMode: "series", seriesKey: series.key, folderId: series.primaryFolderId })
+    go({
+      viewMode: "series",
+      sourceId: activeSeriesSourceId,
+      seriesKey: series.key,
+      folderId: series.primaryFolderId,
+    })
     window.scrollTo({ top: 0 })
     void db.setLastFolder(series.primaryFolderId).catch(console.warn)
   }
 
   const selectSource = (sourceId: string) => {
-    hasUserNavigated.current = true
     const targetFolder =
       sourceId === ALL_SOURCES_ID
         ? "0"
         : sourceId === LOCAL_SOURCE_ID
           ? (root.children.some((child) => child.id === LOCAL_FOLDER_ID) ? LOCAL_FOLDER_ID : "0")
           : `source:${sourceId}`
-    setSelectedSourceId(sourceId)
-    setSelectedSeriesKey(null)
-    setCurrentFolderId(targetFolder)
-    persistNav({ sourceId, seriesKey: null, folderId: targetFolder })
+    go({ viewMode, sourceId, seriesKey: null, folderId: targetFolder })
     void db.setLastFolder(targetFolder).catch(console.warn)
   }
 
   const switchViewMode = (mode: ViewMode) => {
-    hasUserNavigated.current = true
-    setViewMode(mode)
+    if (mode === viewMode) return
     if (mode === "folders") {
       const targetFolder =
-        selectedSourceId === ALL_SOURCES_ID
-          ? currentFolderId
-          : selectedSourceId === LOCAL_SOURCE_ID
+        activeSeriesSourceId === ALL_SOURCES_ID
+          ? "0"
+          : activeSeriesSourceId === LOCAL_SOURCE_ID
             ? (root.children.some((child) => child.id === LOCAL_FOLDER_ID) ? LOCAL_FOLDER_ID : "0")
-            : currentFolderId === "0"
-              ? `source:${selectedSourceId}`
-              : currentFolderId
-      setCurrentFolderId(targetFolder)
-      persistNav({ viewMode: mode, folderId: targetFolder })
+            : `source:${activeSeriesSourceId}`
+      go({ viewMode: "folders", sourceId: activeSeriesSourceId, seriesKey: null, folderId: targetFolder })
     } else {
-      persistNav({ viewMode: mode })
+      go({ viewMode: "series", sourceId: activeFolderSourceId, seriesKey: null, folderId: currentFolderId })
     }
   }
 
@@ -687,12 +692,8 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
       navigateToFolder(targetId)
       return
     }
-    hasUserNavigated.current = true
     if (targetId === "0") {
-      setSelectedSeriesKey(null)
-      setSelectedSourceId(ALL_SOURCES_ID)
-      setCurrentFolderId("0")
-      persistNav({ sourceId: ALL_SOURCES_ID, seriesKey: null, folderId: "0" })
+      go({ viewMode: "series", sourceId: ALL_SOURCES_ID, seriesKey: null, folderId: "0" })
       void db.setLastFolder("0").catch(console.warn)
       return
     }
@@ -704,8 +705,7 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
       selectSource(targetId.slice("source:".length))
       return
     }
-    setSelectedSeriesKey(null)
-    persistNav({ seriesKey: null })
+    go({ viewMode: "series", sourceId: activeSeriesSourceId, seriesKey: null, folderId: "0" })
     void db.setLastFolder("0").catch(console.warn)
   }
 
@@ -760,6 +760,7 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
 
   const isFolderRoot = folderPath.length === 1
   const isTopLevel = viewMode === "series" ? !selectedSeries : isFolderRoot
+  const showContinueCard = !(viewMode === "series" && selectedSeries)
   const hasAnySources = sources.length > 0 || catalog.sources.length > 0
 
   const folderCount = currentFolder.children.filter(isFolder).length
@@ -777,8 +778,7 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
   return (
     <div
       className={cn(
-        "mx-auto flex w-full max-w-[1040px] flex-col px-4 pt-3 pb-8 sm:px-6 sm:pt-7 sm:pb-16",
-        isTopLevel ? "gap-6 sm:gap-8" : "gap-6 sm:gap-7",
+        "mx-auto flex w-full max-w-[1040px] flex-col gap-6 px-4 pt-3 pb-8 sm:gap-7 sm:px-6 sm:pt-7 sm:pb-16",
         className
       )}
     >
@@ -786,7 +786,7 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
 
       {isTopLevel && <h1 className="sr-only">Library</h1>}
 
-      {isTopLevel && lastReadEntry && (
+      {showContinueCard && lastReadEntry && (
         <ContinueCard
           comic={lastReadEntry.file}
           sourceId={lastReadEntry.sourceId}
@@ -803,10 +803,10 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
           showSourceBadge={showSourceBadgesOnCards}
         />
       ) : (
-        <>
+        <div className="flex flex-col gap-4">
           {(catalog.sources.length > 0 || sources.length > 0) && (
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div role="group" aria-label="Catalog sources" className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b pb-2.5">
+              <div role="group" aria-label="Catalog sources" className="flex flex-wrap items-center gap-1">
                 {multipleSources && (
                   <button
                     type="button"
@@ -814,20 +814,14 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
                     aria-label="All sources"
                     onClick={() => selectSource(ALL_SOURCES_ID)}
                     className={cn(
-                      "inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 sm:text-[13px]",
+                      "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
                       activeSourceId === ALL_SOURCES_ID
-                        ? "border-primary/40 bg-primary text-primary-foreground"
-                        : "bg-card text-muted-foreground hover:text-foreground"
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
                     )}
                   >
-                    <span>All sources</span>
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none",
-                        activeSourceId === ALL_SOURCES_ID ? "bg-primary-foreground/20" : "bg-muted"
-                      )}
-                    >
+                    <span>All</span>
+                    <span aria-hidden="true" className="font-mono text-[11px] opacity-65">
                       {catalog.series.length}
                     </span>
                   </button>
@@ -835,7 +829,6 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
 
                 {catalog.sources.map((source) => {
                   const isActive = activeSourceId === source.id
-                  const Icon = source.isLocalFallback ? HardDrive : Server
                   const tooltip = [
                     source.name,
                     source.host,
@@ -845,47 +838,10 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
                     .filter(Boolean)
                     .join(" · ")
 
-                  const pillContent = (
+                  const tabContent = (
                     <>
-                      <Icon
-                        aria-hidden="true"
-                        className={cn(
-                          "size-3.5 shrink-0",
-                          multipleSources && isActive ? "text-primary-foreground" : "text-primary"
-                        )}
-                      />
-                      <span className="max-w-[180px] truncate">{source.name}</span>
-                      {source.isDefault && (
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "hidden rounded-full px-1.5 text-[10px] sm:inline",
-                            multipleSources && isActive
-                              ? "bg-primary-foreground/20 text-primary-foreground"
-                              : "bg-muted text-muted-foreground"
-                          )}
-                        >
-                          Default
-                        </span>
-                      )}
-                      {source.hasPutio && (
-                        <Cloud
-                          aria-hidden="true"
-                          className={cn(
-                            "size-3 shrink-0",
-                            multipleSources && isActive ? "text-primary-foreground/85" : "text-muted-foreground"
-                          )}
-                        />
-                      )}
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none",
-                          multipleSources && isActive
-                            ? "bg-primary-foreground/20 text-primary-foreground"
-                            : "bg-muted text-muted-foreground"
-                        )}
-                      >
+                      <span className="max-w-[160px] truncate">{source.name}</span>
+                      <span aria-hidden="true" className="font-mono text-[11px] opacity-65">
                         {source.seriesCount}
                       </span>
                     </>
@@ -896,9 +852,9 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
                       <span
                         key={source.id}
                         title={tooltip}
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-full border bg-card px-3 text-xs font-medium text-foreground sm:text-[13px]"
+                        className="inline-flex h-8 items-center gap-1.5 px-1 text-[13px] font-medium text-foreground"
                       >
-                        {pillContent}
+                        {tabContent}
                       </span>
                     )
                   }
@@ -912,103 +868,100 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
                       title={tooltip}
                       onClick={() => selectSource(source.id)}
                       className={cn(
-                        "inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 sm:text-[13px]",
+                        "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
                         isActive
-                          ? "border-primary/40 bg-primary text-primary-foreground"
-                          : "bg-card text-foreground hover:bg-accent/50"
+                          ? "bg-accent text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
                       )}
                     >
-                      {pillContent}
+                      {tabContent}
                     </button>
                   )
                 })}
               </div>
 
               <div className="flex items-center gap-2">
-                <div role="group" aria-label="Library view" className="flex rounded-[10px] border bg-card p-[3px]">
-                  <button
-                    type="button"
-                    aria-pressed={viewMode === "series"}
-                    aria-label="Series view"
-                    onClick={() => switchViewMode("series")}
-                    className={cn(
-                      "inline-flex min-h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-xs font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                      viewMode === "series" ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    <LayoutGrid aria-hidden="true" className="size-3.5" />
-                    <span>Series</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={viewMode === "folders"}
-                    aria-label="Folders view"
-                    onClick={() => switchViewMode("folders")}
-                    className={cn(
-                      "inline-flex min-h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-xs font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                      viewMode === "folders" ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    <FolderTree aria-hidden="true" className="size-3.5" />
-                    <span>Folders</span>
-                  </button>
-                </div>
-
-                <Link
-                  href="/downloaded"
-                  title="Manage catalog sources"
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-[10px] border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                >
-                  <Settings2 aria-hidden="true" className="size-3.5" />
-                  <span className="hidden sm:inline">Sources</span>
-                </Link>
-              </div>
-            </div>
-          )}
-
-          {viewMode === "series" ? (
-            <section className="flex flex-col gap-4">
-              {catalog.series.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="relative min-w-[200px] flex-1 sm:max-w-sm">
+                {catalog.entries.length > 0 && (
+                  <div className="relative w-44 sm:w-56">
                     <Search
                       aria-hidden="true"
-                      className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+                      className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
                     />
                     <input
                       type="search"
                       value={query}
                       onChange={(event) => setQuery(event.target.value)}
-                      placeholder="Filter titles, creators, genres, sources…"
+                      placeholder="Search…"
                       aria-label="Filter library"
-                      className="h-10 w-full rounded-[10px] border bg-card pr-9 pl-9 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                      className="h-8 w-full rounded-lg border bg-card/60 pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
                     />
                     {query && (
                       <button
                         type="button"
                         aria-label="Clear search"
                         onClick={() => setQuery("")}
-                        className="absolute top-1/2 right-2 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                        className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                       >
-                        <X aria-hidden="true" className="size-3.5" />
+                        <X aria-hidden="true" className="size-3" />
                       </button>
                     )}
                   </div>
+                )}
 
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs font-medium text-muted-foreground sm:text-[13px]">
-                      {visibleSeries.length} series
-                    </span>
+                {catalog.entries.length > 0 && (
+                  viewMode === "series" ? (
                     <SortControl
                       options={seriesSortOptions}
                       sortKey={effectiveSeriesSortKey}
                       sortDirection={seriesSortDirection}
                       onSort={handleSeriesSort}
                     />
-                  </div>
-                </div>
-              )}
+                  ) : (
+                    <SortControl
+                      options={FOLDER_SORT_OPTIONS}
+                      sortKey={folderSortKey}
+                      sortDirection={folderSortDirection}
+                      onSort={handleFolderSort}
+                    />
+                  )
+                )}
 
+                <div role="group" aria-label="Library view" className="flex rounded-lg bg-muted/70 p-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={viewMode === "series"}
+                    aria-label="Series view"
+                    title="Series view"
+                    onClick={() => switchViewMode("series")}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                      viewMode === "series" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <LayoutGrid aria-hidden="true" className="size-3.5" />
+                    <span className="hidden sm:inline">Series</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={viewMode === "folders"}
+                    aria-label="Folders view"
+                    title="Folders view"
+                    onClick={() => switchViewMode("folders")}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                      viewMode === "folders" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <FolderTree aria-hidden="true" className="size-3.5" />
+                    <span className="hidden sm:inline">Folders</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {viewMode === "series" ? (
+            <section className="flex flex-col gap-4">
               {visibleSeries.length > 0 ? (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4">
                   {visibleSeries.map((series) => (
@@ -1062,31 +1015,17 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
           ) : (
             <section className="flex flex-col">
               {isFolderRoot ? (
-                <div className="flex flex-wrap items-center justify-between gap-4 pb-3 sm:pb-4">
-                  <h2 className="text-[13px] font-medium text-muted-foreground">{rootCounts}</h2>
-                  <SortControl
-                    options={FOLDER_SORT_OPTIONS}
-                    sortKey={folderSortKey}
-                    sortDirection={folderSortDirection}
-                    onSort={handleFolderSort}
-                  />
+                <div className="pb-3">
+                  <h2 className="text-xs font-medium text-muted-foreground">{rootCounts}</h2>
                 </div>
               ) : (
-                <div className="flex flex-wrap items-end justify-between gap-4 pb-4 sm:pb-5">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <h1 className="text-2xl font-semibold tracking-[-0.02em] break-words sm:text-[32px] sm:leading-tight">
-                      {isSourceFolder(currentFolder) || currentFolder.id === LOCAL_FOLDER_ID
-                        ? currentFolder.name
-                        : formatFolderTitle(currentFolder.name)}
-                    </h1>
-                    <div className="font-mono text-xs text-muted-foreground">{folderSummary}</div>
-                  </div>
-                  <SortControl
-                    options={FOLDER_SORT_OPTIONS}
-                    sortKey={folderSortKey}
-                    sortDirection={folderSortDirection}
-                    onSort={handleFolderSort}
-                  />
+                <div className="flex flex-col gap-1 pb-4">
+                  <h1 className="text-2xl font-semibold tracking-[-0.02em] break-words sm:text-[28px] sm:leading-tight">
+                    {isSourceFolder(currentFolder) || currentFolder.id === LOCAL_FOLDER_ID
+                      ? currentFolder.name
+                      : formatFolderTitle(currentFolder.name)}
+                  </h1>
+                  <div className="font-mono text-xs text-muted-foreground">{folderSummary}</div>
                 </div>
               )}
 
@@ -1106,6 +1045,17 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
                     </li>
                   ))}
                 </ul>
+              ) : query.trim() ? (
+                <div className="flex flex-col items-center gap-3 rounded-2xl border py-12 text-center">
+                  <p className="text-sm text-muted-foreground">No folders or files match your search.</p>
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    className="rounded-lg border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+                  >
+                    Clear search
+                  </button>
+                </div>
               ) : (
                 <p className="border-y py-12 text-center text-sm text-muted-foreground">
                   {isFolderRoot ? "Your library is empty" : "This folder is empty"}
@@ -1113,7 +1063,7 @@ export function FileManager({ data, sources = [], className, lastFolderId = "0" 
               )}
             </section>
           )}
-        </>
+        </div>
       )}
     </div>
   )

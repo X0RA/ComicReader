@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { Bookmark, BookOpen, ChevronRight } from "lucide-react";
+import { Bookmark } from "lucide-react";
 import { useState } from "react";
-import { ThemeSwitcher } from "@/components/theme-controls";
+import { LibraryHeader } from "@/components/library-header";
 import BookmarkList from "@/components/bookmark-list";
 import BookmarkEditor from "@/components/bookmark-editor";
 import { useBookmarks } from "@/lib/use-bookmarks";
@@ -19,13 +19,8 @@ export default function BookmarksPage() {
   }
   const latest = (rows: ComicBookmark[]) => rows.reduce((max, row) => Math.max(max, row.updatedAt), 0);
   const comics = [...groups.values()].sort((a, b) => latest(b) - latest(a));
-  return <main className="mx-auto flex min-h-dvh w-full max-w-[880px] flex-col gap-8 px-5 pt-7 pb-16 sm:px-6">
-    <header className="flex items-center justify-between gap-4">
-      <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium">
-        <Link href="/" aria-label="Library" className="-ml-2 flex size-11 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary"><BookOpen size={18} /></Link>
-        <ChevronRight size={12} className="text-muted-foreground" /><span aria-current="page">Bookmarks</span>
-      </nav><ThemeSwitcher />
-    </header>
+  return <main className="mx-auto flex min-h-dvh w-full max-w-[1040px] flex-col gap-6 px-4 pt-3 pb-16 sm:gap-8 sm:px-6 sm:pt-7">
+    <LibraryHeader section="bookmarks" showOfflineStatus={false} />
     <section aria-labelledby="bookmarks-title">
       <h1 id="bookmarks-title" className="text-[32px] font-semibold tracking-tight">Bookmarks</h1>
       <p className="mt-1 text-sm text-muted-foreground">{loading ? "Loading bookmarks…" : `${bookmarks.length} saved ${bookmarks.length === 1 ? "page" : "pages"} across ${comics.length} ${comics.length === 1 ? "comic" : "comics"}`}</p>
