@@ -146,3 +146,133 @@ test('background height changes above a scrolling reader preserve the visible po
   });
   expect(after).toBeCloseTo(before, 1);
 });
+
+test('shows live download percentage and byte progress with Content-Length, catalog size fallback, and unknown size', async ({ page }) => {
+  const meta = await page.evaluate(() => fetch('/stream-meta.json').then(res => res.json()) as Promise<{ size: number }>);
+
+  const runStreamCase = (id: string, url: string, size?: number) => page.evaluate(async ({ id, url, size }) => {
+    const snapshots: { phase: string; valuenow: string | null; text: string }[] = [];
+    const record = () => {
+      const section = document.querySelector('section[aria-label="Opening comic"]');
+      if (!section) return;
+      const bar = section.querySelector('[role="progressbar"]');
+      const phase = section.querySelector('[role="status"]')?.textContent ?? '';
+      const valuenow = bar?.getAttribute('aria-valuenow') ?? null;
+      const text = section.textContent ?? '';
+      const prev = snapshots.at(-1);
+      if (!prev || prev.phase !== phase || prev.valuenow !== valuenow || prev.text !== text) {
+        snapshots.push({ phase, valuenow, text });
+      }
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+    await window.readerTest.seedRemoteComic(id, url, size);
+    window.readerTest.mountComic(id);
+    while (window.readerTest.firstReady?.id !== id) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    observer.disconnect();
+    return snapshots;
+  }, { id, url, size });
+
+  // 1. Streaming response with Content-Length header
+  const withHeader = await runStreamCase('stream-cl', '/stream.cbz');
+  const headerDownloading = withHeader.filter(s => s.phase === 'Downloading for offline reading…' && s.valuenow !== null);
+  const headerPercents = headerDownloading.map(s => Number(s.valuenow));
+  expect(headerPercents.some(v => v > 0 && v < 100)).toBe(true);
+  expect(Math.max(...headerPercents)).toBeGreaterThan(Math.min(...headerPercents));
+  expect(headerDownloading.some(s => s.text.includes('%') && s.text.includes('MB'))).toBe(true);
+
+  // 2. Chunked response without Content-Length, using catalog size fallback
+  const withCatalog = await runStreamCase('stream-catalog', '/stream-chunked.cbz', meta.size);
+  const catalogDownloading = withCatalog.filter(s => s.phase === 'Downloading for offline reading…' && s.valuenow !== null);
+  const catalogPercents = catalogDownloading.map(s => Number(s.valuenow));
+  expect(catalogPercents.some(v => v > 0 && v < 100)).toBe(true);
+  expect(Math.max(...catalogPercents)).toBeGreaterThan(Math.min(...catalogPercents));
+  expect(catalogDownloading.some(s => s.text.includes('%') && s.text.includes('/'))).toBe(true);
+
+  // 3. Chunked response with neither Content-Length nor catalog size still shows live bytes downloaded
+  const unknownSize = await runStreamCase('stream-unknown', '/stream-chunked.cbz', 0);
+  const unknownDownloading = unknownSize.filter(s => s.phase === 'Downloading for offline reading…');
+  expect(unknownDownloading.length).toBeGreaterThan(0);
+  expect(unknownDownloading.every(s => s.valuenow === null)).toBe(true);
+  expect(unknownDownloading.some(s => s.text.includes('downloaded'))).toBe(true);
+
+  // 4. Underestimated catalog size switches cleanly to unknown-size mode without dropping throttling
+  const underestimated = await runStreamCase('stream-under', '/stream-chunked.cbz', Math.floor(meta.size * 0.2));
+  const underDownloading = underestimated.filter(s => s.phase === 'Downloading for offline reading…');
+  expect(underDownloading.some(s => s.valuenow === null && s.text.includes('downloaded'))).toBe(true);
+});
+
+test('a second tab opening an in-flight download receives live intermediate progress', async ({ context, page }) => {
+  const second = await context.newPage();
+  await second.goto('/reader');
+  await second.waitForFunction(() => !!window.readerTest);
+
+  await page.evaluate(async () => {
+    await window.readerTest.seedRemoteComic('shared-stream', '/stream.cbz');
+  });
+
+  // Start observing in Tab 2 before Tab 1 starts downloading.
+  const tab2SnapshotsPromise = second.evaluate(async () => {
+    const snapshots: { phase: string; valuenow: string | null; text: string }[] = [];
+    const record = () => {
+      const section = document.querySelector('section[aria-label="Opening comic"]');
+      if (!section) return;
+      const bar = section.querySelector('[role="progressbar"]');
+      const phase = section.querySelector('[role="status"]')?.textContent ?? '';
+      const valuenow = bar?.getAttribute('aria-valuenow') ?? null;
+      const text = section.textContent ?? '';
+      const prev = snapshots.at(-1);
+      if (!prev || prev.phase !== phase || prev.valuenow !== valuenow || prev.text !== text) {
+        snapshots.push({ phase, valuenow, text });
+      }
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+    // Small delay so Tab 1 acquires the writer lock first.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    window.readerTest.mountComic('shared-stream');
+    while (window.readerTest.firstReady?.id !== 'shared-stream') {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    observer.disconnect();
+    return snapshots;
+  });
+
+  await page.evaluate(() => window.readerTest.mountComic('shared-stream'));
+  const [tab2Snapshots] = await Promise.all([
+    tab2SnapshotsPromise,
+    page.waitForFunction(() => window.readerTest.firstReady?.id === 'shared-stream'),
+  ]);
+  await second.close();
+
+  const downloading = tab2Snapshots.filter(s => s.phase === 'Downloading for offline reading…' && s.valuenow !== null);
+  const percents = downloading.map(s => Number(s.valuenow));
+  expect(percents.some(v => v > 0 && v < 100)).toBe(true);
+});
+
+test('gzip-encoded archives succeed whether decoded bytes are larger or smaller than Content-Length', async ({ page }) => {
+  const meta = await page.evaluate(() => fetch('/stream-meta.json').then(res => res.json()) as Promise<{
+    size: number;
+    incompressibleSize: number;
+    gzipSmallerLength: number;
+    gzipLargerLength: number;
+  }>);
+  expect(meta.gzipSmallerLength).toBeLessThan(meta.size);
+  expect(meta.gzipLargerLength).toBeGreaterThan(meta.incompressibleSize);
+
+  await page.evaluate(async size => {
+    await window.readerTest.seedRemoteComic('gzip-smaller', '/gzip-smaller.cbz', size);
+    window.readerTest.mountComic('gzip-smaller');
+  }, meta.size);
+  await page.waitForFunction(() => window.readerTest.firstReady?.id === 'gzip-smaller');
+  expect(await page.evaluate(() => window.readerTest.comic?.error)).toBeUndefined();
+
+  await page.evaluate(async size => {
+    await window.readerTest.seedRemoteComic('gzip-larger', '/gzip-larger.cbz', size);
+    window.readerTest.mountComic('gzip-larger');
+  }, meta.incompressibleSize);
+  await page.waitForFunction(() => window.readerTest.firstReady?.id === 'gzip-larger');
+  expect(await page.evaluate(() => window.readerTest.comic?.error)).toBeUndefined();
+});

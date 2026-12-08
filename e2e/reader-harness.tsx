@@ -5,6 +5,7 @@ import JSZip from 'jszip';
 import ComicView from '../app/read/[id]/_comicView';
 import { useComic } from '../app/read/[id]/_useComic';
 import PreparationProgress from '../app/read/[id]/_preparationProgress';
+import ReaderLoading from '../app/read/[id]/_readerLoading';
 import { db } from '../lib/dexieDB';
 import { prepareReaderPage } from '../lib/reader-image';
 import { defaultReaderSettings, type ReaderSettings } from '../lib/reader-settings';
@@ -22,7 +23,7 @@ function ComicProbe({ id, requestedPage }: { id: string; requestedPage?: number 
     comic = state;
     if (!state.loading && state.pages.length && !firstReady) firstReady = state;
   }, [state]);
-  return state.loading ? <p>Opening comic</p> : <PreparationProgress prepared={state.prepared} total={state.pages.length} />;
+  return state.loading ? <ReaderLoading phase={state.phase} progress={state.progress} detail={state.detail} subdetail={state.subdetail} /> : <PreparationProgress prepared={state.prepared} total={state.pages.length} />;
 }
 const readerTest = {
   prepareReaderPage,
@@ -30,6 +31,11 @@ const readerTest = {
   get firstReady() { return firstReady; },
   mountComic(id: string, requestedPage?: number) { comic = firstReady = undefined; flushSync(() => root.render(<ComicProbe id={id} requestedPage={requestedPage} />)); },
   unmount() { flushSync(() => root.render(null)); },
+  async seedRemoteComic(id: string, url: string, size?: number) {
+    await db.downloads.delete(id);
+    await db.comicDownloads.delete(id);
+    await db.storeComicsData([{ id, name: `${id}.cbz`, type: 'file', extension: 'cbz', link: url, size: size ?? 0, readStatus: 'unread', lastPage: 0, totalPages: 0 }]);
+  },
   async seedComic(id: string, total: number, savedPage = 1, broken: number[] = []) {
     const canvas = document.createElement('canvas'); canvas.width = 100; canvas.height = 150;
     const context = canvas.getContext('2d')!;

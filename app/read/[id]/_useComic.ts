@@ -4,14 +4,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { localCatalog } from "@/lib/local-catalog";
 import { isOfflineReading } from "@/lib/offline";
 import JSZip from "jszip";
-import { withArchive, getComicDownloadStatus, preloadComic } from "@/lib/downloads";
+import { withArchive, preloadComic } from "@/lib/downloads";
+import { formatDownloadLoadingState, formatTransferSize } from "@/lib/download-progress";
 import { maintainArchives } from "@/lib/archiveMaintenance";
 import { db } from "@/lib/dexieDB";
 import { readLibraryNavState } from "@/lib/library-catalog";
 import { findReaderChapter, type ReaderChapter } from "@/lib/reader-catalog";
 import { archiveImageNames, FULL_PAGE, type ReaderPage } from "@/lib/reader-pages";
 import { prepareReaderPage } from "@/lib/reader-image";
-import { prepareReaderPages } from "@/lib/reader-preparation";
+import { prepareReaderPages, readerPreparationWindow } from "@/lib/reader-preparation";
 
 interface ComicState {
   id: string;
@@ -22,24 +23,25 @@ interface ComicState {
   prepared: number;
   preparing: boolean;
   loading: boolean;
-  progress: number;
+  progress: number | null;
   phase: string;
+  detail?: string;
+  subdetail?: string;
   error?: string;
   warning?: string;
 }
 
 export function useComic(id: string, retry: number, requestedPage?: number) {
-  const [state, setState] = useState<ComicState>({ id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: 0, phase: "Opening comic…" });
+  const [state, setState] = useState<ComicState>({ id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: null, phase: "Opening comic…" });
   const priority = useRef(1);
   const prioritize = useCallback((page: number) => { priority.current = page; }, []);
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
     void maintainArchives().catch(console.warn);
-    let tracker: ReturnType<typeof setInterval> | undefined;
     const urls = new Set<string>();
     const update = (patch: Partial<ComicState>) => { if (!cancelled) setState(current => ({ ...current, ...patch })); };
-    setState({ id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: 0, phase: "Opening comic…" });
+    setState({ id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: null, phase: "Opening comic…" });
     async function load() {
       try {
         const cached = await localCatalog();
@@ -58,22 +60,17 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
         if (!chapter) throw new Error("This comic is not in the library. Return to the library to refresh the catalog.");
         update({ chapter });
         const saved = await db.getComicStatus(id);
-        update({ phase: "Downloading for offline reading…" });
-        tracker = setInterval(() => {
-          void getComicDownloadStatus(id).then(status => {
-            if (tracker && status?.status === "in_progress") update({ progress: status.progress });
-          }).catch(() => {});
-        }, 350);
         await withArchive({ id, url: chapter.comic.link, name: chapter.comic.name, size: chapter.comic.size || undefined }, async (blob, record) => {
-          clearInterval(tracker); tracker = undefined;
           if (cancelled) return;
-          update({ phase: "Preparing nearby pages…", progress: 0 });
+          update({ phase: "Opening archive…", progress: null, detail: formatTransferSize(blob.size), subdetail: undefined });
           const zip = await JSZip.loadAsync(blob);
           if (cancelled) return;
           const names = archiveImageNames(Object.keys(zip.files)).filter(name => !zip.files[name].dir);
           if (!names.length) throw new Error("No supported page images were found in this archive.");
           const initialPage = Math.max(1, Math.min(names.length, requestedPage ?? (saved?.lastPage || 1)));
           priority.current = initialPage;
+          const openingCount = readerPreparationWindow(names.length, initialPage).length;
+          update({ phase: "Preparing pages…", progress: 0, detail: `0 / ${openingCount} pages`, subdetail: undefined });
           const pages: ReaderPage[] = names.map(name => ({ name, url: "", width: 600, height: 900, crop: FULL_PAGE, tightCrop: FULL_PAGE, status: "pending" }));
           let completed = 0, failed = 0, readable = 0, lastPrepared = 0, lastPublished = 0;
           const publish = () => {
@@ -113,7 +110,10 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
                 // long scrolling chapters do not re-render for every decoded page.
                 if (completed === names.length || Math.abs(lastPrepared - priority.current) <= 2 || performance.now() - lastPublished >= 100) publish();
               }
-              else update({ progress: completed / openingTotal * 100 });
+              else {
+                const pct = openingTotal > 0 ? Math.min(100, (completed / openingTotal) * 100) : 100;
+                update({ phase: "Preparing pages…", progress: pct, detail: `${completed} / ${openingTotal} pages`, subdetail: undefined });
+              }
             },
             opened: async () => {
               if (cancelled) return;
@@ -130,17 +130,19 @@ export function useComic(id: string, retry: number, requestedPage?: number) {
             },
           });
           if (!readable) throw new Error("The archive's page images could not be decoded.");
-        }, controller.signal);
+        }, controller.signal, progress => {
+          update(formatDownloadLoadingState(progress));
+        });
         if (cancelled) return;
         // Same real remote/cache path as an explicit open. A failed preload is nonfatal.
         if (chapter.next) preloadComic({ id: chapter.next.id, url: chapter.next.link, name: chapter.next.name, size: chapter.next.size || undefined });
       } catch (error) {
         update({ loading: false, preparing: false, error: error instanceof Error && error.message ? error.message : "Unable to open this comic." });
-      } finally { clearInterval(tracker); }
+      }
     }
     void load();
-    return () => { cancelled = true; controller.abort(); clearInterval(tracker); urls.forEach(url => URL.revokeObjectURL(url)); };
+    return () => { cancelled = true; controller.abort(); urls.forEach(url => URL.revokeObjectURL(url)); };
   }, [id, retry, requestedPage]);
   // Do not render previous chapter URLs during the render before the effect resets.
-  return { ...(state.id === id && state.requestedPage === requestedPage ? state : { id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: 0, phase: "Opening comic…" } satisfies ComicState), prioritize };
+  return { ...(state.id === id && state.requestedPage === requestedPage ? state : { id, requestedPage, pages: [], initialPage: 1, prepared: 0, preparing: false, loading: true, progress: null, phase: "Opening comic…" } satisfies ComicState), prioritize };
 }

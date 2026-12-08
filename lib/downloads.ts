@@ -2,6 +2,10 @@ import { isOfflineReading } from "./offline";
 import { clearUpscaleModels } from "./upscale/model-cache";
 import { db, DownloadRecord } from './dexieDB';
 import { archiveDirectory, openArchive, removeArchive, storageLock, supportsOPFS, verifyZip, writeArchive, uniqueId, namedLock, tryLock, writerKey, leaseKey } from './archiveStore';
+import { createProgressTracker, resolveInFlightTotal, type DownloadProgress } from './download-progress';
+
+export type { DownloadProgress };
+export type DownloadProgressListener = (progress: DownloadProgress) => void;
 
 export interface ComicSource { id: string; url: string; name?: string; size?: number }
 const matchesSource = (row: DownloadRecord, comic: ComicSource) =>
@@ -16,7 +20,41 @@ function cancellationChannel() {
   }
   return channel;
 }
-interface Transfer { id: string; background: boolean; controller: AbortController; promise: Promise<void>; users: number }
+interface Transfer {
+  id: string;
+  progressKey: string;
+  background: boolean;
+  controller: AbortController;
+  promise: Promise<void>;
+  users: number;
+  listeners: Set<DownloadProgressListener>;
+  latest?: DownloadProgress;
+}
+let progressBus: BroadcastChannel | undefined;
+const crossTabWaiters = new Map<string, Set<Transfer>>();
+const makeProgressKey = (comic: ComicSource) => JSON.stringify([comic.id, comic.url]);
+function progressChannel() {
+  if (!progressBus && typeof BroadcastChannel !== 'undefined') {
+    progressBus = new BroadcastChannel('comic-storage-progress');
+    progressBus.onmessage = event => {
+      const data = event.data as { key?: string; progress?: DownloadProgress } | undefined;
+      if (!data?.key || !data.progress) return;
+      const waiters = crossTabWaiters.get(data.key);
+      if (!waiters) return;
+      for (const waiter of waiters) emitProgress(waiter, data.progress, false);
+    };
+  }
+  return progressBus;
+}
+function emitProgress(item: Transfer, progress: DownloadProgress, broadcast = true) {
+  item.latest = progress;
+  for (const listener of item.listeners) {
+    try { listener(progress); } catch { /* ignore listener errors */ }
+  }
+  if (broadcast && progress.stage !== 'cached') {
+    try { progressChannel()?.postMessage({ key: item.progressKey, progress }); } catch { /* ignore channel errors */ }
+  }
+}
 const pendingTransfers = new Set<Promise<void>>();
 const active = new Map<string, Transfer>();
 export const getComicDownloadStatus = (id: string) => db.downloads.get(id);
@@ -81,12 +119,58 @@ async function transfer(comic: ComicSource, item: Transfer) {
     if (row?.status !== 'completed' || !matchesSource(row, comic)) return false;
     try { await readStored(row); return true; } catch (error) { if (!isUnavailable(error)) throw error; return false; }
   }, 'shared', signal);
-  if (cached) return;
+  if (cached) {
+    emitProgress(item, { stage: 'cached', receivedBytes: 0, totalBytes: comic.size || 0, percent: 100, bytesPerSecond: 0, etaSeconds: null }, false);
+    return;
+  }
+  const waitKey = item.progressKey;
+  progressChannel();
+  let waiters = crossTabWaiters.get(waitKey);
+  if (!waiters) { waiters = new Set(); crossTabWaiters.set(waitKey, waiters); }
+  waiters.add(item);
+  let crossTabActive = true;
+  let fallbackPoll: ReturnType<typeof setInterval> | undefined;
+  const syncFromDb = () => {
+    void db.downloads.get(comic.id).then(row => {
+      if (!crossTabActive || signal.aborted) return;
+      if (row?.status !== 'in_progress' || row.url !== comic.url) return;
+      const received = row.receivedBytes ?? 0;
+      if (item.latest && (item.latest.stage !== 'downloading' || item.latest.receivedBytes >= received)) return;
+      const resolved = resolveInFlightTotal(received, comic.size || 0);
+      const percent = resolved.percent ?? (row.progress > 0 ? Math.min(99, row.progress) : null);
+      emitProgress(item, {
+        stage: 'downloading',
+        receivedBytes: received,
+        totalBytes: resolved.totalBytes,
+        percent,
+        bytesPerSecond: 0,
+        etaSeconds: null,
+      }, false);
+    }).catch(() => {});
+  };
+  syncFromDb();
+  if (typeof BroadcastChannel === 'undefined') {
+    fallbackPoll = setInterval(syncFromDb, 350);
+  }
+  const stopCrossTab = () => {
+    if (!crossTabActive) return;
+    crossTabActive = false;
+    clearInterval(fallbackPoll);
+    const set = crossTabWaiters.get(waitKey);
+    set?.delete(item);
+    if (set && set.size === 0) crossTabWaiters.delete(waitKey);
+  };
+  try {
   await namedLock(writerKey(comic.id), async () => {
+    stopCrossTab();
     signal.throwIfAborted();
     const saved = await db.downloads.get(comic.id);
     if (saved?.status === 'completed' && matchesSource(saved, comic)) {
-      try { await readStored(saved); return; } catch (error) { if (!isUnavailable(error)) throw error; }
+      try {
+        await readStored(saved);
+        emitProgress(item, { stage: 'cached', receivedBytes: 0, totalBytes: saved.fileSize ?? comic.size ?? 0, percent: 100, bytesPerSecond: 0, etaSeconds: null }, false);
+        return;
+      } catch (error) { if (!isUnavailable(error)) throw error; }
     }
     if (isOfflineReading()) throw new Error('This comic is not downloaded on this device. Connect to the internet and download it first.');
     const backend = await supportsOPFS() ? 'opfs' : 'idb';
@@ -110,24 +194,50 @@ async function transfer(comic: ComicSource, item: Transfer) {
     };
     try {
       const hasFallback = saved?.status === 'completed';
+      emitProgress(item, { stage: 'connecting', receivedBytes: 0, totalBytes: comic.size || 0, percent: null, bytesPerSecond: 0, etaSeconds: null });
       watchdog(hasFallback ? 10_000 : 90_000);
       const response = await fetchHeaders(comic.url, signal, hasFallback ? 0 : 2, hasFallback);
       if (!response.ok || !response.body) throw new Error(`Download failed (${response.status}).`);
-      const total = Number(response.headers.get('Content-Length')) || 0;
+      const encoding = response.headers.get('Content-Encoding')?.trim().toLowerCase();
+      const isEncoded = !!encoding && encoding !== 'identity';
+      const parsedLength = Number(response.headers.get('Content-Length'));
+      const headerTotal = !isEncoded && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : 0;
+      const displayTotal = headerTotal || comic.size || 0;
       if (item.background) {
         const { budget } = await storageInfo();
         const used = (await getDownloadedComics()).reduce((sum, row) => sum + (row.fileSize ?? 0), 0);
-        if (item.background && total && used + total > budget) { controller.abort(); throw new Error('Preload skipped: cache budget reached.'); }
+        if (item.background && headerTotal && used + headerTotal > budget) { controller.abort(); throw new Error('Preload skipped: cache budget reached.'); }
       }
-      let received = 0, lastUpdate = 0;
+      const tracker = createProgressTracker(displayTotal, headerTotal > 0);
+      emitProgress(item, tracker.start(performance.now()));
+      let received = 0, lastProgressEmit = 0, lastDbUpdate = 0, reachedTotal = false, crossedEstimate = false;
       watchdog(60_000);
       const stream = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        async transform(chunk, output) {
+        transform(chunk, output) {
           watchdog(60_000);
           received += chunk.byteLength;
-          if (Date.now() - lastUpdate > 500) {
-            lastUpdate = Date.now();
-            await db.downloads.update(comic.id, { receivedBytes: received, progress: total ? Math.min(99, received / total * 100) : 0, updatedAt: Date.now() }).catch(() => {});
+          const now = performance.now();
+          const justReachedTotal = !reachedTotal && displayTotal > 0 && received >= displayTotal;
+          if (justReachedTotal) reachedTotal = true;
+          const justCrossedEstimate = !crossedEstimate && displayTotal > 0 && received > displayTotal;
+          if (justCrossedEstimate) crossedEstimate = true;
+          if (received === chunk.byteLength || justReachedTotal || justCrossedEstimate || now - lastProgressEmit >= 80) {
+            lastProgressEmit = now;
+            emitProgress(item, tracker.update(received, now));
+          }
+          const wallNow = Date.now();
+          if (wallNow - lastDbUpdate > 500) {
+            lastDbUpdate = wallNow;
+            const snapshotReceived = received;
+            const { percent } = resolveInFlightTotal(snapshotReceived, displayTotal);
+            const dbPercent = percent ?? 0;
+            void db.downloads.where('id').equals(comic.id).modify(row => {
+              if (row.token === token && row.status === 'in_progress') {
+                row.receivedBytes = snapshotReceived;
+                row.progress = dbPercent;
+                row.updatedAt = wallNow;
+              }
+            }).catch(() => {});
           }
           output.enqueue(chunk);
         }
@@ -135,11 +245,13 @@ async function transfer(comic: ComicSource, item: Transfer) {
       const blob = pendingFile ? await writeArchive(pendingFile, stream, signal) : await new Response(stream).blob();
       clearTimeout(timer);
       signal.throwIfAborted();
-      if (blob.size !== received || (total && received < total)) throw new Error('The download was truncated.');
+      if (blob.size !== received || (headerTotal && received < headerTotal)) throw new Error('The download was truncated.');
       if (saved?.status === 'completed' && saved.url === comic.url && comic.size && blob.size === saved.fileSize && blob.size !== comic.size) {
         throw new Error('The updated archive is not yet available.');
       }
+      emitProgress(item, { stage: 'verifying', receivedBytes: received, totalBytes: blob.size, percent: 100, bytesPerSecond: 0, etaSeconds: null });
       await verifyZip(blob);
+      emitProgress(item, { stage: 'saving', receivedBytes: received, totalBytes: blob.size, percent: 100, bytesPerSecond: 0, etaSeconds: null });
       await namedLock(leaseKey(comic.id), () => storageLock(async () => {
         signal.throwIfAborted();
         if (item.background) {
@@ -171,20 +283,30 @@ async function transfer(comic: ComicSource, item: Transfer) {
       throw error;
     } finally { clearTimeout(timer); clearInterval(heartbeat); }
   }, 'exclusive', signal);
+  } finally {
+    stopCrossTab();
+  }
   if (!item.background) await enforceBudget(comic.id).catch(console.warn);
 }
-export function downloadComic(comic: ComicSource, signal?: AbortSignal, background = false): Promise<void> {
+export function downloadComic(comic: ComicSource, signal?: AbortSignal, background = false, onProgress?: DownloadProgressListener): Promise<void> {
   cancellationChannel();
   if (signal?.aborted) return Promise.reject(signal.reason);
   const key = JSON.stringify([comic.id, comic.url, comic.size ?? 0]);
+  const listener: DownloadProgressListener | undefined = onProgress ? progress => onProgress(progress) : undefined;
   let entry = active.get(key);
   if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
-    const item: Transfer = { id: comic.id, background, controller, users: 0, promise: Promise.resolve() };
+    const item: Transfer = { id: comic.id, progressKey: makeProgressKey(comic), background, controller, users: 0, promise: Promise.resolve(), listeners: new Set() };
+    if (listener) item.listeners.add(listener);
     item.promise = transfer(comic, item).finally(() => { pendingTransfers.delete(item.promise); if (active.get(key) === item) active.delete(key); });
     pendingTransfers.add(item.promise);
     active.set(key, item);
     entry = item;
+  } else if (listener) {
+    entry.listeners.add(listener);
+    if (entry.latest) {
+      try { listener(entry.latest); } catch { /* ignore listener errors */ }
+    }
   }
   const item = entry;
   if (!background) item.background = false;
@@ -195,6 +317,7 @@ export function downloadComic(comic: ComicSource, signal?: AbortSignal, backgrou
       if (finished) return;
       finished = true;
       signal?.removeEventListener('abort', aborted);
+      if (listener) item.listeners.delete(listener);
       item.users--;
       if (!item.users && signal?.aborted) item.controller.abort(signal.reason);
       if (error !== undefined) reject(error); else resolve();
@@ -213,13 +336,13 @@ export function preloadComic(comic: ComicSource) {
     preload = downloadComic(comic, undefined, true).catch(() => {}).finally(() => { preload = undefined; preloadId = undefined; });
   }
 }
-export async function withArchive<T>(comic: ComicSource, fn: (blob: Blob, record: DownloadRecord) => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function withArchive<T>(comic: ComicSource, fn: (blob: Blob, record: DownloadRecord) => Promise<T>, signal?: AbortSignal, onProgress?: DownloadProgressListener): Promise<T> {
   if (preloadId && preloadId !== comic.id) {
     for (const item of active.values()) if (item.id === preloadId && item.background) item.controller.abort();
   }
   for (let attempt = 0; ; attempt++) {
     let refreshError: unknown;
-    try { await downloadComic(comic, signal); }
+    try { await downloadComic(comic, signal, false, onProgress); }
     catch (error) {
       signal?.throwIfAborted();
       if (error instanceof DOMException && error.name === 'AbortError') throw error;
